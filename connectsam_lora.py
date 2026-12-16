@@ -1,13 +1,10 @@
 """
-connectsam_lora.py - ConnectSAM using Meta's SAM 3 (facebook/sam3):
-  - Prompt-only SAM 3 baseline (zero training; text prompt or K-shot exemplar prototypes)
-  - Frozen SAM 3 Vision Encoder + LoRA + soft-clDice (with optional overlapping uniform tiling)
-  - Mask export for end-to-end RQ3 graph tamper detection (graph_tamper_pipeline.py)
-
-Prerequisites on Google Colab GPU:
-  1. Accept Meta's terms at https://huggingface.co/facebook/sam3
-  2. pip install -q -U transformers accelerate huggingface_hub networkx scikit-image scipy opencv-python-headless
-  3. Run `huggingface_hub.login()` with your HF read token.
+connectsam_lora.py - ConnectSAM v2 using Meta's SAM 3 (facebook/sam3):
+  - Prompt-only SAM 3 baseline (text prompt or K-shot exemplar prototypes)
+  - Frozen SAM 3 Vision Encoder + LoRA + soft-clDice
+  - Default 256x256 Hann-blended tiled inference + val threshold calibration
+  - Linear LR warmup + cosine schedule (5e-4 default) for low-shot stability
+  - Binary (data_v2) and multi-class (SegPCBX: bg/trace/pad/via) ready
 """
 import argparse
 import gc
@@ -27,7 +24,7 @@ from eval_protocol import cluster_bootstrap, fmt, load_split, paired_bootstrap, 
 
 
 # =====================================================================
-# 1. Losses: Dice + Differentiable soft-clDice
+# 1. Losses: Dice + Differentiable soft-clDice (Binary & Multi-Class)
 # =====================================================================
 def soft_erode(x: torch.Tensor) -> torch.Tensor:
     p1 = -F.max_pool2d(-x, (3, 1), 1, (1, 0))
@@ -64,6 +61,16 @@ def dice_loss(prob: torch.Tensor, target: torch.Tensor, eps: float = 1.0) -> tor
     return 1.0 - (2.0 * inter + eps) / (prob.sum() + target.sum() + eps)
 
 
+def multiclass_dice_loss(probs: torch.Tensor, target_idx: torch.Tensor, eps: float = 1.0) -> torch.Tensor:
+    """Mean Dice loss across foreground classes 1..C-1."""
+    C = probs.shape[1]
+    oh = F.one_hot(target_idx.clamp(0, C - 1), num_classes=C).permute(0, 3, 1, 2).float()
+    losses = []
+    for c in range(1, C):
+        losses.append(dice_loss(probs[:, c : c + 1], oh[:, c : c + 1], eps=eps))
+    return torch.stack(losses).mean() if losses else dice_loss(probs[:, :1], oh[:, :1], eps=eps)
+
+
 # =====================================================================
 # 2. LoRA Injection for SAM 3 Attention Layers
 # =====================================================================
@@ -85,7 +92,6 @@ class LoRALinear(nn.Module):
 
 
 def inject_lora_sam3(vision_encoder: nn.Module, r: int = 8, alpha: float = 16.0) -> int:
-    """Attach LoRA adapters to query/value/qkv projections inside SAM 3 vision attention blocks."""
     replaced = 0
     for full_name, module in list(vision_encoder.named_modules()):
         if not any(tag in full_name.lower() for tag in ("attn", "attention")):
@@ -122,7 +128,6 @@ def get_sam3_preprocess_params(model_id: str) -> tuple[int, list[float], list[fl
 
 
 def preprocess_gray_for_sam3(x_gray: torch.Tensor, img_size: int, mean: list[float], std: list[float]) -> torch.Tensor:
-    """(B, 1, H, W) in [0,1] -> (B, 3, img_size, img_size) normalized for SAM 3."""
     x3 = x_gray.repeat(1, 3, 1, 1)
     if x3.shape[-2:] != (img_size, img_size):
         x3 = F.interpolate(x3, size=(img_size, img_size), mode="bilinear", align_corners=False)
@@ -132,7 +137,6 @@ def preprocess_gray_for_sam3(x_gray: torch.Tensor, img_size: int, mean: list[flo
 
 
 def extract_sam3_fpn(vision_encoder: nn.Module, pixel_values: torch.Tensor) -> torch.Tensor:
-    """Return the highest-resolution 4D FPN feature map from Sam3VisionModel."""
     out = vision_encoder(pixel_values)
     fpn = getattr(out, "fpn_hidden_states", None)
     if fpn:
@@ -146,15 +150,21 @@ def extract_sam3_fpn(vision_encoder: nn.Module, pixel_values: torch.Tensor) -> t
 
 
 class ConnectSAM3(nn.Module):
-    def __init__(self, model_id: str = "facebook/sam3", lora_r: int = 8, lora_alpha: float = 16.0):
+    def __init__(
+        self,
+        model_id: str = "facebook/sam3",
+        lora_r: int = 8,
+        lora_alpha: float = 16.0,
+        num_classes: int = 1,
+    ):
         super().__init__()
+        self.num_classes = num_classes
         self.img_size, self.mean, self.std = get_sam3_preprocess_params(model_id)
 
         full_sam3 = Sam3Model.from_pretrained(model_id)
         self.vision_encoder = full_sam3.vision_encoder
         vcfg = full_sam3.config.vision_config
         feat_dim = int(getattr(vcfg, "fpn_hidden_size", 256))
-        # Free unused text encoder / DETR decoder to save GPU VRAM
         del full_sam3
         gc.collect()
 
@@ -162,7 +172,6 @@ class ConnectSAM3(nn.Module):
             p.requires_grad_(False)
         self.n_lora = inject_lora_sam3(self.vision_encoder, r=lora_r, alpha=lora_alpha)
 
-        # Lightweight high-resolution local skip branch to preserve 1-3px traces
         self.stem = nn.Sequential(
             nn.Conv2d(1, 24, 3, padding=1),
             nn.GroupNorm(4, 24),
@@ -183,7 +192,7 @@ class ConnectSAM3(nn.Module):
             nn.Conv2d(32 + 24, 32, 3, padding=1),
             nn.GroupNorm(4, 32),
             nn.ReLU(True),
-            nn.Conv2d(32, 1, 1),
+            nn.Conv2d(32, num_classes, 1),
         )
 
     def forward(self, x_gray: torch.Tensor) -> torch.Tensor:
@@ -196,7 +205,7 @@ class ConnectSAM3(nn.Module):
 
 
 # =====================================================================
-# 4. Prompt-Only SAM 3 Baselines (Zero Training, Oracle-Free)
+# 4. Prompt-Only SAM 3 Baseline
 # =====================================================================
 @torch.no_grad()
 def run_sam3_prompt_only(
@@ -207,7 +216,6 @@ def run_sam3_prompt_only(
     text_prompt: str | None = None,
 ) -> list[np.ndarray]:
     if text_prompt:
-        # Native SAM 3 open-vocabulary text prompting (zero-shot)
         proc = Sam3Processor.from_pretrained(model_id)
         sam3 = Sam3Model.from_pretrained(model_id).to(dev).eval()
         preds = []
@@ -221,16 +229,16 @@ def run_sam3_prompt_only(
                 outputs, threshold=0.35, mask_threshold=0.5, target_sizes=[(H, W)]
             )[0]
             masks = res.get("masks")
-            if masks is not None and len(masks) > 0:
-                union = (masks.any(dim=0).cpu().numpy().astype(np.uint8)) * 255
-            else:
-                union = np.zeros((H, W), dtype=np.uint8)
+            union = (
+                (masks.any(dim=0).cpu().numpy().astype(np.uint8)) * 255
+                if (masks is not None and len(masks) > 0)
+                else np.zeros((H, W), dtype=np.uint8)
+            )
             preds.append(union)
         del sam3
         torch.cuda.empty_cache()
         return preds
 
-    # K-shot exemplar prototype baseline using frozen SAM 3 FPN features (no training)
     img_size, mean, std = get_sam3_preprocess_params(model_id)
     full_sam3 = Sam3Model.from_pretrained(model_id)
     enc = full_sam3.vision_encoder.to(dev).eval()
@@ -270,9 +278,17 @@ def run_sam3_prompt_only(
 
 
 # =====================================================================
-# 5. Training & Hann-Blended Tiled Inference
+# 5. Training (Warmup + Cosine), Hann Tiling & Val Threshold Calibration
 # =====================================================================
-def sample_crops(items: list[dict], bs: int, size: int, rng: np.random.Generator, dev: str, fg_prob: float = 0.75):
+def sample_crops(
+    items: list[dict],
+    bs: int,
+    size: int,
+    rng: np.random.Generator,
+    dev: str,
+    num_classes: int = 1,
+    fg_prob: float = 0.75,
+):
     xs, ys = [], []
     for _ in range(bs):
         it = items[int(rng.integers(len(items)))]
@@ -286,8 +302,11 @@ def sample_crops(items: list[dict], bs: int, size: int, rng: np.random.Generator
         else:
             y0 = int(rng.integers(0, H - sz + 1))
             x0 = int(rng.integers(0, W - sz + 1))
+
         x = it["img"][y0 : y0 + sz, x0 : x0 + sz].astype(np.float32) / 255.0
-        y = (it["gt"][y0 : y0 + sz, x0 : x0 + sz] > 0).astype(np.float32)
+        raw_y = it["gt"][y0 : y0 + sz, x0 : x0 + sz]
+        y = (raw_y > 0).astype(np.float32) if num_classes == 1 else raw_y.astype(np.int64)
+
         k = int(rng.integers(0, 4))
         if k:
             x, y = np.rot90(x, k), np.rot90(y, k)
@@ -295,8 +314,13 @@ def sample_crops(items: list[dict], bs: int, size: int, rng: np.random.Generator
             x, y = x[:, ::-1], y[:, ::-1]
         xs.append(x.copy())
         ys.append(y.copy())
-    to_t = lambda a: torch.from_numpy(np.stack(a))[:, None].to(dev)
-    return to_t(xs), to_t(ys)
+
+    x_t = torch.from_numpy(np.stack(xs))[:, None].to(dev)
+    if num_classes == 1:
+        y_t = torch.from_numpy(np.stack(ys))[:, None].to(dev)
+    else:
+        y_t = torch.from_numpy(np.stack(ys)).long().to(dev)
+    return x_t, y_t
 
 
 def train_connectsam3(
@@ -312,6 +336,8 @@ def train_connectsam3(
     crop_size: int,
     bs: int,
     lr: float,
+    warmup_steps: int = 15,
+    num_classes: int = 1,
 ) -> ConnectSAM3:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -322,28 +348,52 @@ def train_connectsam3(
         if "_fg" not in it:
             it["_fg"] = np.argwhere(it["gt"] > 0)
 
-    model = ConnectSAM3(model_id=model_id, lora_r=lora_r, lora_alpha=2.0 * lora_r).to(dev)
+    model = ConnectSAM3(
+        model_id=model_id, lora_r=lora_r, lora_alpha=2.0 * lora_r, num_classes=num_classes
+    ).to(dev)
     trainable = [p for p in model.parameters() if p.requires_grad]
     n_train = sum(p.numel() for p in trainable)
     n_tot = sum(p.numel() for p in model.parameters())
-    print(f"  SAM 3 LoRA layers={model.n_lora} | trainable={n_train/1e6:.2f}M / {n_tot/1e6:.2f}M ({100*n_train/n_tot:.2f}%)", flush=True)
+    print(
+        f"  SAM 3 LoRA layers={model.n_lora} | classes={num_classes} | "
+        f"trainable={n_train/1e6:.2f}M / {n_tot/1e6:.2f}M ({100*n_train/n_tot:.2f}%)",
+        flush=True,
+    )
 
     opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr * 0.05)
+
+    def lr_lambda(step_idx: int) -> float:
+        if warmup_steps > 0 and step_idx < warmup_steps:
+            return float(step_idx + 1) / float(warmup_steps)
+        progress = (step_idx - warmup_steps) / max(1, steps - warmup_steps)
+        cosine = 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+        return 0.05 + 0.95 * cosine
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lr_lambda)
     scaler = torch.amp.GradScaler("cuda", enabled=(dev == "cuda"))
     warm_end = steps // 4
 
     model.train()
     for step in range(steps):
-        x, y = sample_crops(shots, bs, crop_size, rng, dev)
+        x, y = sample_crops(shots, bs, crop_size, rng, dev, num_classes=num_classes)
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast("cuda", enabled=(dev == "cuda")):
             logit = model(x)
-            prob = torch.sigmoid(logit)
-            loss = F.binary_cross_entropy_with_logits(logit, y) + dice_loss(prob, y)
-            if use_cldice and step >= warm_end:
-                ramp = min(1.0, (step - warm_end + 1) / max(1, steps // 4))
-                loss = loss + (alpha * ramp) * cl_dice_loss(prob, y, iters=skel_iters)
+            if num_classes == 1:
+                prob = torch.sigmoid(logit)
+                loss = F.binary_cross_entropy_with_logits(logit, y) + dice_loss(prob, y)
+                if use_cldice and step >= warm_end:
+                    ramp = min(1.0, (step - warm_end + 1) / max(1, steps // 4))
+                    loss = loss + (alpha * ramp) * cl_dice_loss(prob, y, iters=skel_iters)
+            else:
+                probs = torch.softmax(logit, dim=1)
+                loss = F.cross_entropy(logit, y) + multiclass_dice_loss(probs, y)
+                if use_cldice and step >= warm_end:
+                    ramp = min(1.0, (step - warm_end + 1) / max(1, steps // 4))
+                    fg_prob = (1.0 - probs[:, 0:1]).clamp(0.0, 1.0)
+                    fg_gt = (y > 0).float().unsqueeze(1)
+                    loss = loss + (alpha * ramp) * cl_dice_loss(fg_prob, fg_gt, iters=skel_iters)
+
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(trainable, 1.0)
@@ -362,25 +412,29 @@ def _hann2d(h: int, w: int) -> np.ndarray:
 
 
 @torch.no_grad()
-def predict_model(
+def predict_probs(
     model: ConnectSAM3,
     items: list[dict],
     dev: str,
-    tile_size: int = 0,
-    tile_overlap: int = 128,
+    tile_size: int = 256,
+    tile_overlap: int = 64,
 ) -> list[np.ndarray]:
+    """Return list of probability maps: (H, W) for binary or (C, H, W) for multi-class."""
     model.eval()
-    preds = []
+    C = model.num_classes
+    outputs = []
     for it in items:
         img = it["img"].astype(np.float32) / 255.0
         H, W = img.shape
         if tile_size <= 0 or (H <= tile_size and W <= tile_size):
             x = torch.from_numpy(img)[None, None].to(dev)
             with torch.amp.autocast("cuda", enabled=(dev == "cuda")):
-                prob = torch.sigmoid(model(x))[0, 0].float().cpu().numpy()
+                logits = model(x)
+                p = torch.sigmoid(logits)[0, 0] if C == 1 else torch.softmax(logits, dim=1)[0]
+            prob = p.float().cpu().numpy()
         else:
             stride = max(1, tile_size - tile_overlap)
-            acc = np.zeros((H, W), dtype=np.float32)
+            acc = np.zeros((H, W), dtype=np.float32) if C == 1 else np.zeros((C, H, W), dtype=np.float32)
             wgt = np.zeros((H, W), dtype=np.float32)
             ys = list(range(0, max(1, H - tile_size + 1), stride))
             xs = list(range(0, max(1, W - tile_size + 1), stride))
@@ -394,13 +448,58 @@ def predict_model(
                     patch = img[y0:y1, x0:x1]
                     x = torch.from_numpy(patch)[None, None].to(dev)
                     with torch.amp.autocast("cuda", enabled=(dev == "cuda")):
-                        p = torch.sigmoid(model(x))[0, 0].float().cpu().numpy()
+                        logits = model(x)
+                        p = torch.sigmoid(logits)[0, 0] if C == 1 else torch.softmax(logits, dim=1)[0]
+                    p_np = p.float().cpu().numpy()
                     win = _hann2d(y1 - y0, x1 - x0)
-                    acc[y0:y1, x0:x1] += p * win
+                    if C == 1:
+                        acc[y0:y1, x0:x1] += p_np * win
+                    else:
+                        acc[:, y0:y1, x0:x1] += p_np * win[None, :, :]
                     wgt[y0:y1, x0:x1] += win
-            prob = acc / np.maximum(wgt, 1e-6)
-        preds.append(((prob > 0.5) * 255).astype(np.uint8))
-    return preds
+            prob = acc / np.maximum(wgt if C == 1 else wgt[None, :, :], 1e-6)
+        outputs.append(prob)
+    return outputs
+
+
+def probs_to_masks(probs: list[np.ndarray], tau: float, binary_output: bool = True) -> list[np.ndarray]:
+    masks = []
+    for p in probs:
+        if p.ndim == 2:
+            masks.append(((p > tau).astype(np.uint8) * 255))
+        else:
+            fg_prob = 1.0 - p[0]
+            fg_cls = np.argmax(p[1:], axis=0) + 1
+            cls_map = np.where(fg_prob > tau, fg_cls, 0).astype(np.uint8)
+            masks.append(((cls_map > 0).astype(np.uint8) * 255) if binary_output else cls_map)
+    return masks
+
+
+def calibrate_threshold(
+    val_items: list[dict],
+    val_probs: list[np.ndarray],
+    candidates: tuple[float, ...] = (0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65),
+) -> tuple[float, dict]:
+    """Select tau minimizing (broken_rate + merged_rate) first, then maximizing mean IoU."""
+    best_tau = 0.50
+    best_key = (float("inf"), -float("inf"), float("inf"))
+    best_stats = {}
+    for tau in candidates:
+        masks = probs_to_masks(val_probs, tau, binary_output=True)
+        res = cluster_bootstrap(per_board_table(val_items, masks))
+        topo_err = float(res["broken_rate"]["est"] + res["merged_rate"]["est"])
+        iou_est = float(res["iou"]["est"])
+        key = (round(topo_err, 6), -round(iou_est, 4), abs(tau - 0.50))
+        if key < best_key:
+            best_key = key
+            best_tau = float(tau)
+            best_stats = {
+                "tau": float(tau),
+                "iou": iou_est,
+                "broken_rate": float(res["broken_rate"]["est"]),
+                "merged_rate": float(res["merged_rate"]["est"]),
+            }
+    return best_tau, best_stats
 
 
 def export_split_predictions(
@@ -411,17 +510,19 @@ def export_split_predictions(
     dev: str,
     tile_size: int,
     tile_overlap: int,
+    tau: float = 0.50,
 ):
-    """Save clean & tampered predicted masks for val/test so graph_tamper_pipeline.py can score RQ3."""
     out_dir.mkdir(parents=True, exist_ok=True)
     root_p = Path(root)
     meta = json.loads((root_p / "meta.json").read_text())
+    binary_out = model.num_classes == 1
     for b in meta["boards"]:
         if b.get("split") not in splits:
             continue
-        for lk, info in b["layers"].items():
+        for _, info in b["layers"].items():
             img = cv2.imread(str(root_p / info["image"]), cv2.IMREAD_GRAYSCALE)
-            pred = predict_model(model, [{"img": img}], dev, tile_size=tile_size, tile_overlap=tile_overlap)[0]
+            prob = predict_probs(model, [{"img": img}], dev, tile_size=tile_size, tile_overlap=tile_overlap)[0]
+            pred = probs_to_masks([prob], tau, binary_output=binary_out)[0]
             cv2.imwrite(str(out_dir / Path(info["mask"]).name), pred)
 
 
@@ -431,31 +532,39 @@ def export_split_predictions(
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="data_v2")
-    ap.add_argument("--eval_split", choices=["val", "test"], default="val")
+    ap.add_argument("--eval_split", choices=["val", "test"], default="test")
     ap.add_argument("--mode", choices=["prompt_only", "lora"], default="lora")
     ap.add_argument("--model_id", default="facebook/sam3")
-    ap.add_argument("--text_prompt", default=None, help="Optional zero-shot text prompt for --mode prompt_only")
+    ap.add_argument("--text_prompt", default=None)
     ap.add_argument("--shots", type=int, nargs="+", default=[1, 5, 10])
     ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--steps", type=int, default=150)
+    ap.add_argument("--warmup_steps", type=int, default=15)
     ap.add_argument("--lora_r", type=int, default=8)
     ap.add_argument("--alpha", type=float, default=0.5)
     ap.add_argument("--skel_iters", type=int, default=4)
     ap.add_argument("--crop_size", type=int, default=256)
     ap.add_argument("--bs", type=int, default=1)
-    ap.add_argument("--lr", type=float, default=1e-3)
-    ap.add_argument("--tile_size", type=int, default=0, help="0=full image, >0=overlapping uniform tiling")
-    ap.add_argument("--tile_overlap", type=int, default=128)
-    ap.add_argument("--export_pred_dir", default=None, help="Export val+test masks for graph_tamper_pipeline.py")
+    ap.add_argument("--lr", type=float, default=5e-4)
+    ap.add_argument("--num_classes", type=int, default=1, help="1=binary (data_v2), 4=SegPCBX (bg/trace/pad/via)")
+    ap.add_argument("--tile_size", type=int, default=256, help="0=full image, >0=Hann-blended tiling (default 256)")
+    ap.add_argument("--tile_overlap", type=int, default=64)
+    ap.add_argument("--no_calib", action="store_true", help="Disable val threshold sweep and lock tau=0.50")
+    ap.add_argument("--export_pred_dir", default=None)
     ap.add_argument("--out", default="connectsam3_results.json")
     a = ap.parse_args()
 
     dev = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
-    print(f"Device={dev} | mode={a.mode} | model={a.model_id} | root={a.root} | eval_split={a.eval_split}")
+    print(
+        f"Device={dev} | mode={a.mode} | model={a.model_id} | root={a.root} | "
+        f"eval={a.eval_split} | tile={a.tile_size} | lr={a.lr} | warmup={a.warmup_steps} | classes={a.num_classes}"
+    )
 
     train_items = load_split(a.root, "train")
-    eval_items = load_split(a.root, a.eval_split)
-    results = {"config": vars(a), "runs": {}, "paired_deltas": {}}
+    val_items = load_split(a.root, "val")
+    eval_items = val_items if a.eval_split == "val" else load_split(a.root, "test")
+
+    results = {"config": vars(a), "runs": {}, "paired_deltas": {}, "thresholds": {}}
 
     for K in a.shots:
         if a.mode == "prompt_only":
@@ -473,28 +582,47 @@ def main():
         tables = {"lora_plain": [], "lora_cldice": []}
         for name, use_cl in (("lora_plain", False), ("lora_cldice", True)):
             per_seed = []
+            seed_taus = []
             for s in range(a.seeds):
                 rng = np.random.default_rng(1000 + s)
                 shots = [train_items[int(i)] for i in rng.choice(len(train_items), min(K, len(train_items)), replace=False)]
                 model = train_connectsam3(
                     shots, use_cl, s, dev, a.model_id,
                     a.steps, a.lora_r, a.alpha, a.skel_iters, a.crop_size, a.bs, a.lr,
+                    warmup_steps=a.warmup_steps, num_classes=a.num_classes,
                 )
-                preds = predict_model(model, eval_items, dev, tile_size=a.tile_size, tile_overlap=a.tile_overlap)
+
+                if a.no_calib:
+                    tau = 0.50
+                    v_probs = None
+                else:
+                    v_probs = predict_probs(model, val_items, dev, tile_size=a.tile_size, tile_overlap=a.tile_overlap)
+                    tau, _ = calibrate_threshold(val_items, v_probs)
+                seed_taus.append(tau)
+
+                eval_probs = (
+                    v_probs
+                    if (a.eval_split == "val" and v_probs is not None)
+                    else predict_probs(model, eval_items, dev, tile_size=a.tile_size, tile_overlap=a.tile_overlap)
+                )
+                preds = probs_to_masks(eval_probs, tau, binary_output=True)
                 tbl = per_board_table(eval_items, preds)
                 res = cluster_bootstrap(tbl)
                 tables[name].append(tbl)
                 per_seed.append(res)
-                print(f"K={K} {name:12s} seed={s}: {fmt(res)}", flush=True)
+                print(f"K={K} {name:12s} seed={s} (tau={tau:.2f}): {fmt(res)}", flush=True)
 
                 if a.export_pred_dir and s == 0:
                     exp_dir = Path(a.export_pred_dir) / f"K{K}_{name}_seed{s}"
-                    export_split_predictions(model, a.root, ("val", "test"), exp_dir, dev, a.tile_size, a.tile_overlap)
-                    print(f"  Exported val+test masks to {exp_dir}", flush=True)
+                    export_split_predictions(
+                        model, a.root, ("val", "test"), exp_dir, dev, a.tile_size, a.tile_overlap, tau=tau
+                    )
+                    print(f"  Exported val+test masks to {exp_dir} (tau={tau:.2f})", flush=True)
 
                 del model
                 torch.cuda.empty_cache()
             results["runs"][f"K{K}_{name}"] = per_seed
+            results["thresholds"][f"K{K}_{name}"] = seed_taus
 
         deltas = [paired_bootstrap(tables["lora_plain"][s], tables["lora_cldice"][s]) for s in range(a.seeds)]
         results["paired_deltas"][f"K{K}"] = deltas

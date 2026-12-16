@@ -7,9 +7,9 @@ A synthetic 2-layer PCB X-ray/CT generator and topology-aware evaluation suite b
 - `synth_pcb.py`: Procedural 2-layer PCB generator (pads, through-hole vias, A\*-routed non-touching nets), X-ray renderer (`blur`, `noise`, `ghost`), verified cut/bridge tamper injection, board-level `train`/`val`/`test` splits, `--randomize` mode, exact `meta.json` logging, `iou()`, and `conn_metrics()`.
 - `eval_protocol.py`: Board-level evaluation with cluster-bootstrap 95% CIs and paired board deltas (`paired_bootstrap`).
 - `cldice_experiment.py`: Few-shot U-Net benchmark comparing `BCE + Dice` vs. `BCE + Dice + soft-clDice` at 1, 3, and 5 shots.
-- `graph_tamper_pipeline.py`: Skeleton repair, multi-layer NetworkX connectivity graph extraction, clean-vs-clean calibration, and RQ3 tamper detection benchmark.
+- `graph_tamper_pipeline.py`: Component-aware multi-layer NetworkX connectivity graph extraction (trace junctions, endpoints, and SegPCBX pad/via anchors), net-split/merge + selective endpoint tamper detection, clean-board validation calibration, `--out` export, and `--repair` ablation flag.
 - `prepare_segpcbx.py`: Inspector and converter for PhysicalDB SegPCBX (COCO JSON) into the unified board/layer + simulated-tamper schema.
-- `connectsam_lora.py`: Frozen SAM 3 (`facebook/sam3`) + LoRA + soft-clDice few-shot segmentation, prompt-only SAM 3 baseline, Hann-blended tiling, and mask export.
+- `connectsam_lora.py`: ConnectSAM v2 — frozen SAM 3 (`facebook/sam3`) + LoRA + soft-clDice (binary & 4-class SegPCBX), linear LR warmup + cosine schedule (`lr=5e-4`), `256x256` Hann-blended tiled inference, val threshold calibration, prompt-only SAM 3 baseline, and mask export.
 - `generate_data_v2_figures.py`: Reproduces the `data_v2` benchmark charts and NetworkX graph overlay figures under `figures/`.
 - `sweep_baselines.py`: Evaluates Otsu, Otsu+opening, and fixed-threshold baselines across datasets and synthetic degradation sweeps.
 - `fewshot_unet.py`: Trains and evaluates 1-, 3-, and 5-shot PyTorch U-Net models (`UNetSmall`) on held-out layers.
@@ -94,13 +94,13 @@ python3 graph_tamper_pipeline.py --root data_v2 --split test --pred_mode otsu
 # 3. Run 5-seed U-Net baseline vs. clDice on val
 python3 cldice_experiment.py --root data_v2 --eval_split val --seeds 5 --steps 400 --shots 1 3 5 --out results_val_unet.json
 
-# 4. Run SAM 3 prompt-only and SAM 3 + LoRA experiments
+# 4. Run SAM 3 prompt-only and ConnectSAM v2 (256x256 Hann tiling + val tau calibration)
 python3 connectsam_lora.py --root data_v2 --mode prompt_only --shots 1 5 10 --seeds 3 --eval_split test --out results_sam3_prompt.json
 python3 connectsam_lora.py --root data_v2 --mode lora --shots 1 5 10 --seeds 3 --steps 150 --lora_r 8 --alpha 0.5 --bs 1 --eval_split test --export_pred_dir preds_sam3 --out results_sam3_lora.json
 
-# 5. End-to-end RQ3 tamper detection on SAM 3 predictions
-python3 graph_tamper_pipeline.py --root data_v2 --split test --pred_mode dir --pred_dir preds_sam3/K5_lora_plain_seed0
-python3 graph_tamper_pipeline.py --root data_v2 --split test --pred_mode dir --pred_dir preds_sam3/K5_lora_cldice_seed0
+# 5. End-to-end RQ3 tamper detection on SAM 3 predictions (with JSON export)
+python3 graph_tamper_pipeline.py --root data_v2 --split test --pred_mode dir --pred_dir preds_sam3/K5_lora_plain_seed0 --out rq3_K5_plain.json
+python3 graph_tamper_pipeline.py --root data_v2 --split test --pred_mode dir --pred_dir preds_sam3/K5_lora_cldice_seed0 --out rq3_K5_cldice.json
 ```
 
 ## Quickstart
