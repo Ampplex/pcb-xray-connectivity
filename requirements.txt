@@ -1,0 +1,11 @@
+numpy>=1.26
+scipy>=1.11
+opencv-python>=4.8
+scikit-image>=0.22
+pillow>=10.0
+matplotlib>=3.8
+torch>=2.1
+transformers>=4.45
+accelerate>=0.30
+networkx>=3.0
+tqdm>=4.66
