@@ -347,9 +347,11 @@ def train_connectsam3(
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+        prev_scale = scaler.get_scale()
         scaler.step(opt)
         scaler.update()
-        sched.step()
+        if scaler.get_scale() >= prev_scale:
+            sched.step()
     return model
 
 
