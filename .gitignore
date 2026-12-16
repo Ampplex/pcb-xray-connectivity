@@ -13,4 +13,6 @@ connectsam_results.json
 /results_*.json
 /sanity_*.json
 /colab_artifacts/
+/colab_artifacts_v2_1/
+*.pkl
 .DS_Store

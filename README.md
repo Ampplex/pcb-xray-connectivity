@@ -10,7 +10,8 @@ A synthetic 2-layer PCB X-ray/CT generator and topology-aware evaluation suite b
 - `graph_tamper_pipeline.py`: Component-aware multi-layer NetworkX connectivity graph extraction (trace junctions, endpoints, and SegPCBX pad/via anchors), net-split/merge + selective endpoint tamper detection, clean-board validation calibration, `--out` export, and `--repair` ablation flag.
 - `prepare_segpcbx.py`: Inspector and converter for PhysicalDB SegPCBX (COCO JSON) into the unified board/layer + simulated-tamper schema.
 - `connectsam_lora.py`: ConnectSAM v2 — frozen SAM 3 (`facebook/sam3`) + LoRA + soft-clDice (binary & 4-class SegPCBX), linear LR warmup + cosine schedule (`lr=5e-4`), `256x256` Hann-blended tiled inference, val threshold calibration, prompt-only SAM 3 baseline, and mask export.
-- `generate_data_v2_figures.py`: Reproduces the `data_v2` benchmark charts and NetworkX graph overlay figures under `figures/`.
+- `generate_v2_figures.py` / `generate_data_v2_figures.py`: Reproduce the ConnectSAM v2.1 (`figures_v2/`) and v1 (`figures/`) benchmark charts and NetworkX graph overlay figures.
+- `build_summary.py`: Aggregates segmentation & tamper JSON outputs into `results/data_v2/metrics_summary.json` and `BENCHMARK_SUMMARY.md` (with optional `requirements_pinned.txt` snapshot).
 - `sweep_baselines.py`: Evaluates Otsu, Otsu+opening, and fixed-threshold baselines across datasets and synthetic degradation sweeps.
 - `fewshot_unet.py`: Trains and evaluates 1-, 3-, and 5-shot PyTorch U-Net models (`UNetSmall`) on held-out layers.
 - `eval_sam3.py`: Prompt-only SAM 3 evaluation harness supporting `facebookresearch/sam3`, Hugging Face `Sam3Model` (`transformers`), `ultralytics`, and directory evaluation (`eval_dir`).
@@ -20,7 +21,7 @@ A synthetic 2-layer PCB X-ray/CT generator and topology-aware evaluation suite b
 
 ## Benchmark Results (`data_v2` Held-Out Test Split)
 
-All models below are evaluated on the **20 held-out test boards** (`40` clean layers, `205` ground-truth connected components) generated with `synth_pcb.py --out data_v2 --n 100 --seed 3 --randomize` (`60` train / `20` val / `20` test boards; randomized blur `1.0–1.6`, noise `0.04–0.20`, cross-layer ghost `0.15–0.50`, per-net widths `{2, 3, 4}` px), plus **40 test tampers** (`20` cuts + `20` bridges). Stored benchmark JSONs live in [`results/data_v2/`](results/data_v2/).
+All models below are evaluated on the **20 held-out test boards** (`40` clean layers, `205` ground-truth connected components) generated with `synth_pcb.py --out data_v2 --n 100 --seed 3 --randomize` (`60` train / `20` val / `20` test boards; randomized blur `1.0–1.6`, noise `0.04–0.20`, cross-layer ghost `0.15–0.50`, per-net widths `{2, 3, 4}` px), plus **40 test tampers** (`20` cuts + `20` bridges). Stored benchmark JSONs and summaries live in [`results/data_v2/`](results/data_v2/), [`metrics_summary.json`](results/data_v2/metrics_summary.json), and [`BENCHMARK_SUMMARY.md`](BENCHMARK_SUMMARY.md).
 
 ### RQ1 & RQ2: Pixel IoU vs. Broken-Net Connectivity
 
@@ -30,49 +31,49 @@ All models below are evaluated on the **20 held-out test boards** (`40` clean la
 | **Prompt-Only SAM 3** (`facebook/sam3`) | `K=1` / `5` / `10` (3 seeds) | `0.282` / `0.278` / `0.279` | `8.46%` / `7.32%` / `7.15%` | `13.66%` / `13.66%` / `13.82%` |
 | **Few-Shot U-Net (`BCE+Dice`)** | `K=1` / `5` / `10` (5 seeds) | `0.948` / `0.964` / `0.971` | `10.54%` / `4.49%` / `1.95%` | `0.00%` |
 | **Few-Shot U-Net (`+clDice`)** | `K=1` / `5` / `10` (5 seeds, `alpha=0.5`) | `0.950` / `0.963` / `0.970` | `10.24%` / `4.29%` / `1.95%` | `0.00%` |
-| **SAM 3 + LoRA (Full-Board, plain)** | `K=1` / `5` / `10` (3 seeds, `150` steps) | `0.766` / `0.852` / `0.883` | **`0.16%`** (`1/205` in 1/3 seeds) | `0.16%` / `0.00%` / `0.00%` |
-| **SAM 3 + LoRA (Full-Board, `+clDice`)** | `K=1` / `5` / `10` (3 seeds, `alpha=0.5`) | `0.761` / `0.840` / `0.869` | **`0.16%`** (`1/205` in 1/3 seeds) | `0.16%` / `0.00%` / `0.00%` |
-| **SAM 3 + LoRA (256x256 Tiled, plain)** | `K=5` (1 seed, `tile_size=256`) | **`0.962`** | **`0.00%` (`0/205`)** | **`0.00%`** |
-| **SAM 3 + LoRA (256x256 Tiled, `+clDice`)** | `K=5` (1 seed, `tile_size=256`) | `0.956` | **`0.00%` (`0/205`)** | **`0.00%`** |
+| **SAM 3 + LoRA v1 (Full-Board, plain)** | `K=1` / `5` / `10` (3 seeds, `tile_size=0`, `lr=2e-3`) | `0.766` / `0.852` / `0.883` | `0.16%` (`1/205` in 1/3 seeds) | `0.16%` / `0.00%` / `0.00%` |
+| **SAM 3 + LoRA v1 (Full-Board, `+clDice`)** | `K=1` / `5` / `10` (3 seeds, `alpha=0.5`) | `0.761` / `0.840` / `0.869` | `0.16%` (`1/205` in 1/3 seeds) | `0.16%` / `0.00%` / `0.00%` |
+| **ConnectSAM v2.1 (`288x288` Tiled + Warmup + Val `tau`, plain)** | `K=1` / `5` / `10` (3 seeds, `lr=5e-4`, `15`-step warmup) | `0.872` / `0.940` / **`0.959`** | **`0.00%`** (`0/205` × 3 seeds) | `0.16%` / `0.00%` / `0.00%` |
+| **ConnectSAM v2.1 (`288x288` Tiled + Warmup + Val `tau`, `+clDice`)** | `K=1` / `5` / `10` (3 seeds, `alpha=0.5`, `lr=5e-4`) | `0.871` / **`0.947`** / `0.952` | **`0.00%`** (`0/205` × 3 seeds) | `0.16%` / `0.00%` / `0.00%` |
 
-![Pixel IoU vs. Broken-Net Paradox and Shot Scaling](figures/fig1_rq1_iou_vs_broken.png)
+![ConnectSAM v2.1 Pixel IoU Scaling and Broken-Net Preservation](figures_v2/fig1_v2_segmentation_connectivity.png)
 
 **Key Takeaways (RQ1 & RQ2):**
-- **The Broken-Net Paradox:** Few-shot U-Net reaches high pixel overlap (`0.948`–`0.971` IoU) yet breaks **`10.54%`** (`K=1`) to **`1.95%`** (`K=10`) of ground-truth electrical components across thin, noisy traces.
+- **Zero broken components across all 18 ConnectSAM v2.1 runs (`0 / 3,690` GT nets):** Switching to Hann-blended tiled inference (`288x288` in the `results_v2_upgraded_sam3_lora.json` run), linear LR warmup (`15` steps, `lr=5e-4`), and validation-calibrated `tau` raises mean IoU from `0.766 → 0.872` at `K=1`, `0.852 → 0.947` (`±0.002` SD with `+clDice`) at `K=5`, and `0.883 → 0.959` at `K=10`—eliminating every single broken trace across all `K=1`, `K=5`, and `K=10` seeds.
+- **The Broken-Net Paradox in CNNs:** Even at `0.948`–`0.971` IoU, Few-Shot U-Net breaks **`10.54%`** (`K=1`) to **`1.95%`** (`K=10`) of ground-truth electrical components across thin, noisy traces.
 - **Prompt-only SAM 3 struggles on raw X-ray radiographs:** Without fine-tuning, zero-shot SAM 3 averages `0.278`–`0.282` IoU with `7.15%`–`8.46%` broken and `~13.7%` merged nets due to noise and cross-layer CT ghosting.
-- **SAM 3 + LoRA preserves trace continuity from 1 shot:** Updating `0.24%` of vision-encoder parameters via LoRA drops broken nets to **`0.16%`** even at `K=1`, while **256x256 Hann-blended tiling at `K=5`** closes the pixel-resolution gap (`0.962` IoU, **`0.00%` broken**, **`0.00%` merged**).
-- **`clDice` effect:** On `val` at 20 steps (`sanity_sam3.json`), adding `soft-clDice` eliminated `K=1` SAM 3 breaks (`2/186 = 1.08%` → `0/186 = 0.00%`). On `test` (`150` steps), SAM 3 + LoRA already saturates at `0.16%` broken (`0.00pp` paired delta), while `U-Net + clDice` shows a small paired reduction at `K=1` (`-0.29pp ± 0.59pp`) and `K=5` (`-0.20pp ± 1.00pp`).
 
 ---
 
-### RQ3: End-to-End Graph Tamper Detection (`40` Test Tampers + `20` Clean Boards)
+### RQ3: End-to-End Multi-Layer Graph Tamper Detection (`40` Test Tampers + `20` Clean Boards, `seed=0`)
 
-Calibrated on clean `val` boards (`match_radius=6.0`, `min_edge_len=8.0`):
+Evaluated with `graph_tamper_pipeline.py` v2 (net-split/merge + selective endpoint checks; clean-board validation calibration):
 
-| Mask Source | Clean-Board FA | Bridge F1 (`TP/FP/FN`) | Cut F1 (`TP/FP/FN`) | Overall F1 |
-| :--- | :---: | :---: | :---: | :---: |
-| **Ground-Truth Oracle** | `0/20 (0.0%)` | `1.000` (`20/0/0`) | `1.000` (`20/0/0`) | **`1.000`** |
-| **Otsu Thresholding (no repair)** | `0/20 (0.0%)` | `0.095` (`1/0/19`) | `0.261` (`3/0/17`) | `0.182` |
-| **Otsu Thresholding (`--repair`)** | `0/20 (0.0%)` | `0.095` (`1/0/19`) | `0.182` (`2/0/18`) | `0.140` |
-| **SAM 3 + LoRA `K=1` (plain)** | **`0/20 (0.0%)`** | **`1.000`** (`20/0/0`) | **`1.000`** (`20/0/0`) | **`1.000`** |
-| **SAM 3 + LoRA `K=1` (`+clDice`)** | `0/20 (0.0%)` | `0.974` (`19/0/1`) | `1.000` (`20/0/0`) | `0.987` |
-| **SAM 3 + LoRA `K=5` (plain / `+clDice`)** | `1/20 (5.0%)` | `1.000` (`20/0/0`) | `0.976` (`20/1/0`) | `0.988` |
-| **SAM 3 + LoRA `K=5` (`+clDice + --repair`)** | `0/20 (0.0%)` | `1.000` (`20/0/0`) | `0.919` (`17/0/3`) | `0.961` |
-| **SAM 3 + LoRA `K=10` (plain / `+clDice`)** | **`0/20 (0.0%)`** | **`1.000`** (`20/0/0`) | **`1.000`** (`20/0/0`) | **`1.000`** |
+| Mask Source | Clean FA | Bridge F1 (`TP/FP/FN`) | Cut F1 (`TP/FP/FN`) | Overall F1 | Avg Graph (`Nodes / Edges`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Ground-Truth Oracle** | `0/20 (0.0%)` | `1.000` (`20/0/0`) | `1.000` (`20/0/0`) | **`1.000`** | `24.1 / 13.8` |
+| **Otsu Thresholding** | `17/20 (85.0%)` | `0.011` (`20/3706/0`) | `0.462` (`6/0/14`) | `0.014` | `7894.7 / 6800.7` |
+| **ConnectSAM v2.1 `K=1` (plain)** | `1/20 (5.0%)` | `0.976` (`20/1/0`) | `0.889` (`16/0/4`) | `0.935` | `26.5 / 15.9` |
+| **ConnectSAM v2.1 `K=1` (`+clDice`)** | `1/20 (5.0%)` | `0.976` (`20/1/0`) | `0.889` (`16/0/4`) | `0.935` | `25.9 / 15.5` |
+| **ConnectSAM v2.1 `K=5` (plain)** | `0/20 (0.0%)` | `1.000` (`20/0/0`) | `0.889` (`16/0/4`) | `0.947` | `25.8 / 15.3` |
+| **ConnectSAM v2.1 `K=5` (`+clDice`)** | `0/20 (0.0%)` | `1.000` (`20/0/0`) | `0.919` (`17/0/3`) | `0.961` | `27.2 / 17.0` |
+| **ConnectSAM v2.1 `K=5` (`+clDice + --repair`)** | `0/20 (0.0%)` | `1.000` (`20/0/0`) | `0.919` (`17/0/3`) | `0.961` | `27.1 / 16.9` |
+| **ConnectSAM v2.1 `K=10` (plain)** | `0/20 (0.0%)` | `1.000` (`20/0/0`) | `0.889` (`16/0/4`) | `0.947` | `25.9 / 15.7` |
+| **ConnectSAM v2.1 `K=10` (`+clDice`)** | **`0/20 (0.0%)`** | **`1.000`** (`20/0/0`) | **`1.000`** (`20/0/0`) | **`1.000`** | `26.1 / 15.8` |
 
-![End-to-End RQ3 Graph Tamper Detection](figures/fig2_rq3_tamper_detection.png)
+![End-to-End RQ3 Graph Tamper Detection ConnectSAM v2.1](figures_v2/fig2_v2_rq3_tamper_detection.png)
 
-> **Crucial `--repair` Ablation:** Blind post-hoc gap bridging (`repair_mask` with `max_gap_px=12.0`) accidentally closes `3` real ~8 px hardware cuts (`K=5 +clDice` Cut Recall drops from `1.000` to `0.850`), underscoring why learned connectivity from **1-shot SAM 3 + LoRA** outperforms post-processing heuristics.
+> **Topology Loss Impact on Real Cut Tampers:** With selective endpoint checking, **`K=10 (+clDice)` achieves `1.000` Cut F1 (`20/20`) and `1.000` Overall F1 (`0.0%` FA)**, whereas `K=10 (plain)` and `K=5 (plain)` stall at `0.889` Cut F1 (`16/20`), and `K=5 (+clDice)` improves Cut F1 to `0.919` (`17/20`).
 
 ---
 
-### Multi-Layer NetworkX Circuit Graph Overlay (`board_004 L0`)
+### Multi-Layer NetworkX Circuit Graph Overlay (`board_004 L0`, `K=10 +clDice`)
 
-Comparison between the clean reference graph (`58 nodes, 31 edges`) and tampered prediction (`56 nodes, 30 edges`), isolating the exact severed trace break in `C1/C2`:
+Comparison between the clean reference graph (`8 nodes, 4 edges`) and tampered prediction (`10 nodes, 5 edges`), isolating the severed open-circuit trace in `C1/C2`:
 
-![NetworkX Clean vs. Tampered Graph Diff](figures/fig3_networkx_tamper_overlay.png)
+![NetworkX Clean vs. Tampered Graph Diff ConnectSAM v2.1](figures_v2/fig3_v2_networkx_tamper_overlay.png)
 
-> Reproduce all three plots locally after running experiments with `python3 generate_data_v2_figures.py --results-dir results/data_v2`.
+> Reproduce tables & plots after running experiments with `python3 build_summary.py --skip-pin` and `python3 generate_v2_figures.py` (earlier v1 full-board charts remain under [`figures/`](figures/)).
 
 ## Google Colab GPU Workflow (`data_v2` & SAM 3 ConnectSAM)
 
@@ -143,4 +144,4 @@ python3 eval_sam3.py --data data_synth --backend hf_sam3 --checkpoint facebook/s
 
 - **Synthetic domain gap:** `data_v2` consists of procedurally routed 2-layer Manhattan/45° boards rather than real CAD layouts or reconstructed 3D CT volumes. Real CT cross-validation on **SegPCBX** is wired via `prepare_segpcbx.py` pending dataset preparation.
 - **Limited synthetic tamper taxonomy:** `data_v2` injects **trace cuts** and **bridging traces** (`remove_pad` and `add_via` are additionally supported in `prepare_segpcbx.py` for SegPCBX).
-- **Tiled & seed coverage:** Full-board `SAM 3 + LoRA` and `Prompt-Only SAM 3` were run across 3 seeds, `Few-Shot U-Net` across 5 seeds, and `256x256` tiled `SAM 3 + LoRA` at `K=5` (`1` seed) as a high-resolution verification run.
+- **Tiled & seed coverage:** Full-board `SAM 3 + LoRA` (v1), `ConnectSAM v2.1` (`288x288` tiled + warmup + val `tau`), and `Prompt-Only SAM 3` were run across 3 seeds at `K=1, 5, 10`, and `Few-Shot U-Net` across 5 seeds; RQ3 tamper detection benchmarks were evaluated on `seed0` test predictions.

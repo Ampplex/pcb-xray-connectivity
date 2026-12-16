@@ -1,0 +1,50 @@
+{
+  "config": {
+    "root": "data_v2",
+    "split": "test",
+    "pred_mode": "dir",
+    "pred_dir": "preds_sam3_v2_upgraded/K5_lora_cldice_seed0",
+    "repair": true,
+    "spatial_tol": 25.0,
+    "out": "tamper_results_v2/K5_lora_cldice_seed0_repair.json"
+  },
+  "calibration": {
+    "match_radius": 6.0,
+    "min_edge_len": 16.0,
+    "val_fp_per_board": 0.2
+  },
+  "graph_stats": {
+    "avg_nodes": 27.15,
+    "avg_edges": 16.9,
+    "avg_pad_via_anchors": 0.0
+  },
+  "clean_fa_boards": 0,
+  "clean_boards_total": 20,
+  "clean_fa_rate": 0.0,
+  "metrics": {
+    "bridge": {
+      "TP": 20,
+      "FP": 0,
+      "FN": 0,
+      "P": 1.0,
+      "R": 1.0,
+      "F1": 1.0
+    },
+    "cut": {
+      "TP": 17,
+      "FP": 0,
+      "FN": 3,
+      "P": 1.0,
+      "R": 0.85,
+      "F1": 0.9189189189189189
+    },
+    "overall": {
+      "TP": 37,
+      "FP": 0,
+      "FN": 3,
+      "P": 1.0,
+      "R": 0.925,
+      "F1": 0.961038961038961
+    }
+  }
+}
