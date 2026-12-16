@@ -1,42 +1,33 @@
 """
-connectsam_lora.py - ConnectSAM: Frozen SAM + LoRA + soft-clDice few-shot segmentation,
-oracle-free exemplar prompt-only baseline, Hann-blended uniform tiling, and mask export
-for end-to-end RQ3 graph tamper evaluation.
+connectsam_lora.py - ConnectSAM using Meta's SAM 3 (facebook/sam3):
+  - Prompt-only SAM 3 baseline (zero training; text prompt or K-shot exemplar prototypes)
+  - Frozen SAM 3 Vision Encoder + LoRA + soft-clDice (with optional overlapping uniform tiling)
+  - Mask export for end-to-end RQ3 graph tamper detection (graph_tamper_pipeline.py)
 
-Recommended execution: Google Colab GPU (T4 / L4 / A100).
-Install once on Colab:
-  pip install -q transformers accelerate networkx scikit-image scipy opencv-python-headless
-
-Usage:
-  # Prompt-only baseline (zero training)
-  python3 connectsam_lora.py --root data_v2 --mode prompt_only --shots 1 5 --eval_split val
-
-  # LoRA BCE+Dice vs LoRA BCE+Dice+clDice (with optional tiling & RQ3 mask export)
-  python3 connectsam_lora.py --root data_v2 --mode lora --backbone sam_vit_b \
-      --shots 1 3 5 --seeds 3 --steps 150 --lora_r 8 --alpha 0.5 \
-      --eval_split test --export_pred_dir preds_connectsam
-
-  # Run RQ3 tamper detection on exported ConnectSAM masks
-  python3 graph_tamper_pipeline.py --root data_v2 --split test --pred_mode dir \
-      --pred_dir preds_connectsam/K5_lora_cldice_seed0
+Prerequisites on Google Colab GPU:
+  1. Accept Meta's terms at https://huggingface.co/facebook/sam3
+  2. pip install -q -U transformers accelerate huggingface_hub networkx scikit-image scipy opencv-python-headless
+  3. Run `huggingface_hub.login()` with your HF read token.
 """
 import argparse
+import gc
 import json
 import math
 from pathlib import Path
 
 import cv2
 import numpy as np
+from PIL import Image
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoModel, SamModel
+from transformers import Sam3Model, Sam3Processor
 
 from eval_protocol import cluster_bootstrap, fmt, load_split, paired_bootstrap, per_board_table
 
 
 # =====================================================================
-# 1. Losses (Dice + Differentiable soft-clDice)
+# 1. Losses: Dice + Differentiable soft-clDice
 # =====================================================================
 def soft_erode(x: torch.Tensor) -> torch.Tensor:
     p1 = -F.max_pool2d(-x, (3, 1), 1, (1, 0))
@@ -74,7 +65,7 @@ def dice_loss(prob: torch.Tensor, target: torch.Tensor, eps: float = 1.0) -> tor
 
 
 # =====================================================================
-# 2. Lightweight Self-Contained LoRA Injection
+# 2. LoRA Injection for SAM 3 Attention Layers
 # =====================================================================
 class LoRALinear(nn.Module):
     def __init__(self, base: nn.Linear, r: int = 8, alpha: float = 16.0):
@@ -93,58 +84,54 @@ class LoRALinear(nn.Module):
         return self.base(x) + self.lora_b(self.lora_a(x)) * self.scale
 
 
-def inject_lora_into_attention(root: nn.Module, r: int = 8, alpha: float = 16.0) -> int:
-    """Replace Linear qkv / q_proj / v_proj layers inside attention blocks with LoRALinear."""
+def inject_lora_sam3(vision_encoder: nn.Module, r: int = 8, alpha: float = 16.0) -> int:
+    """Attach LoRA adapters to query/value/qkv projections inside SAM 3 vision attention blocks."""
     replaced = 0
-    for full_name, module in list(root.named_modules()):
-        if "attn" not in full_name.lower():
+    for full_name, module in list(vision_encoder.named_modules()):
+        if not any(tag in full_name.lower() for tag in ("attn", "attention")):
             continue
         for child_name, child in list(module.named_children()):
-            if isinstance(child, nn.Linear) and any(k in child_name.lower() for k in ("qkv", "q_proj", "v_proj")):
+            if isinstance(child, nn.Linear) and any(
+                k in child_name.lower() for k in ("qkv", "q_proj", "v_proj", "query", "value")
+            ):
                 setattr(module, child_name, LoRALinear(child, r=r, alpha=alpha))
                 replaced += 1
     return replaced
 
 
 # =====================================================================
-# 3. ConnectSAM Model (Frozen SAM Encoder + LoRA + High-Res Skip Head)
+# 3. SAM 3 Feature Helpers & ConnectSAM Model
 # =====================================================================
-BACKBONE_IDS = {
-    "sam_vit_b": "facebook/sam-vit-base",
-    "sam2_tiny": "facebook/sam2.1-hiera-tiny",
-    "sam3": "facebook/sam3",
-}
+def get_sam3_preprocess_params(model_id: str) -> tuple[int, list[float], list[float]]:
+    proc = Sam3Processor.from_pretrained(model_id)
+    ip = proc.image_processor
+    size_cfg = getattr(ip, "size", 1008)
+    if isinstance(size_cfg, dict):
+        img_size = int(size_cfg.get("height", size_cfg.get("longest_edge", 1008)))
+    else:
+        img_size = int(size_cfg)
+    mean = list(getattr(ip, "image_mean", [0.5, 0.5, 0.5]))
+    std = list(getattr(ip, "image_std", [0.5, 0.5, 0.5]))
+    return img_size, mean, std
 
 
-def load_sam_backbone(backbone: str, model_id: str | None = None):
-    mid = model_id or BACKBONE_IDS[backbone]
-    if backbone == "sam_vit_b":
-        sam = SamModel.from_pretrained(mid)
-        enc = sam.vision_encoder
-        enc_size = int(sam.config.vision_config.image_size)  # 1024
-        feat_dim = int(sam.config.vision_config.output_channels)  # 256
-        return sam, enc, enc_size, feat_dim
-
-    sam = AutoModel.from_pretrained(mid, trust_remote_code=True)
-    enc = getattr(sam, "vision_encoder", getattr(sam, "image_encoder", sam))
-    enc_size = int(getattr(getattr(sam.config, "vision_config", sam.config), "image_size", 1024))
-    feat_dim = int(getattr(getattr(sam.config, "vision_config", sam.config), "output_channels", 256))
-    return sam, enc, enc_size, feat_dim
-
-
-def _normalize_for_sam(x_gray: torch.Tensor, enc_size: int) -> torch.Tensor:
-    """Convert (B, 1, H, W) in [0,1] -> (B, 3, enc_size, enc_size) ImageNet-normalized."""
+def preprocess_gray_for_sam3(x_gray: torch.Tensor, img_size: int, mean: list[float], std: list[float]) -> torch.Tensor:
+    """(B, 1, H, W) in [0,1] -> (B, 3, img_size, img_size) normalized for SAM 3."""
     x3 = x_gray.repeat(1, 3, 1, 1)
-    if x3.shape[-2:] != (enc_size, enc_size):
-        x3 = F.interpolate(x3, size=(enc_size, enc_size), mode="bilinear", align_corners=False)
-    mean = torch.tensor([0.485, 0.456, 0.406], device=x3.device, dtype=x3.dtype)[None, :, None, None]
-    std = torch.tensor([0.229, 0.224, 0.225], device=x3.device, dtype=x3.dtype)[None, :, None, None]
-    return (x3 - mean) / std
+    if x3.shape[-2:] != (img_size, img_size):
+        x3 = F.interpolate(x3, size=(img_size, img_size), mode="bilinear", align_corners=False)
+    m = torch.tensor(mean, device=x3.device, dtype=x3.dtype)[None, :, None, None]
+    s = torch.tensor(std, device=x3.device, dtype=x3.dtype)[None, :, None, None]
+    return (x3 - m) / s
 
 
-def _extract_4d_features(encoder: nn.Module, pixel_values: torch.Tensor) -> torch.Tensor:
-    out = encoder(pixel_values)
-    feat = out.last_hidden_state if hasattr(out, "last_hidden_state") else (out[0] if isinstance(out, (tuple, list)) else out)
+def extract_sam3_fpn(vision_encoder: nn.Module, pixel_values: torch.Tensor) -> torch.Tensor:
+    """Return the highest-resolution 4D FPN feature map from Sam3VisionModel."""
+    out = vision_encoder(pixel_values)
+    fpn = getattr(out, "fpn_hidden_states", None)
+    if fpn:
+        return max(fpn, key=lambda t: t.shape[-1] * t.shape[-2])
+    feat = out.last_hidden_state if hasattr(out, "last_hidden_state") else out[0]
     if feat.ndim == 3:
         B, N, C = feat.shape
         S = int(round(math.sqrt(N)))
@@ -152,14 +139,22 @@ def _extract_4d_features(encoder: nn.Module, pixel_values: torch.Tensor) -> torc
     return feat
 
 
-class ConnectSAM(nn.Module):
-    def __init__(self, backbone: str = "sam_vit_b", model_id: str | None = None, lora_r: int = 8, lora_alpha: float = 16.0):
+class ConnectSAM3(nn.Module):
+    def __init__(self, model_id: str = "facebook/sam3", lora_r: int = 8, lora_alpha: float = 16.0):
         super().__init__()
-        self.backbone_name = backbone
-        _, self.encoder, self.enc_size, feat_dim = load_sam_backbone(backbone, model_id)
-        for p in self.encoder.parameters():
+        self.img_size, self.mean, self.std = get_sam3_preprocess_params(model_id)
+
+        full_sam3 = Sam3Model.from_pretrained(model_id)
+        self.vision_encoder = full_sam3.vision_encoder
+        vcfg = full_sam3.config.vision_config
+        feat_dim = int(getattr(vcfg, "fpn_hidden_size", 256))
+        # Free unused text encoder / DETR decoder to save GPU VRAM
+        del full_sam3
+        gc.collect()
+
+        for p in self.vision_encoder.parameters():
             p.requires_grad_(False)
-        self.n_lora = inject_lora_into_attention(self.encoder, r=lora_r, alpha=lora_alpha)
+        self.n_lora = inject_lora_sam3(self.vision_encoder, r=lora_r, alpha=lora_alpha)
 
         # Lightweight high-resolution local skip branch to preserve 1-3px traces
         self.stem = nn.Sequential(
@@ -187,83 +182,84 @@ class ConnectSAM(nn.Module):
 
     def forward(self, x_gray: torch.Tensor) -> torch.Tensor:
         H, W = x_gray.shape[-2:]
-        pv = _normalize_for_sam(x_gray, self.enc_size)
-        feat = _extract_4d_features(self.encoder, pv)
+        pv = preprocess_gray_for_sam3(x_gray, self.img_size, self.mean, self.std)
+        feat = extract_sam3_fpn(self.vision_encoder, pv)
         sem = F.interpolate(self.proj(feat), size=(H, W), mode="bilinear", align_corners=False)
         loc = self.stem((x_gray - 0.5) / 0.25)
         return self.head(torch.cat([sem, loc], dim=1))
 
 
 # =====================================================================
-# 4. Oracle-Free Exemplar Prompt-Only SAM Baseline (Zero Training)
+# 4. Prompt-Only SAM 3 Baselines (Zero Training, Oracle-Free)
 # =====================================================================
 @torch.no_grad()
-def run_prompt_only_baseline(
+def run_sam3_prompt_only(
     shots: list[dict],
     eval_items: list[dict],
-    backbone: str,
-    model_id: str | None,
+    model_id: str,
     dev: str,
-    n_pos: int = 8,
-    n_neg: int = 8,
+    text_prompt: str | None = None,
 ) -> list[np.ndarray]:
-    sam, enc, enc_size, _ = load_sam_backbone(backbone, model_id)
-    sam.to(dev).eval()
+    if text_prompt:
+        # Native SAM 3 open-vocabulary text prompting (zero-shot)
+        proc = Sam3Processor.from_pretrained(model_id)
+        sam3 = Sam3Model.from_pretrained(model_id).to(dev).eval()
+        preds = []
+        for it in eval_items:
+            H, W = it["img"].shape
+            pil = Image.fromarray(cv2.cvtColor(it["img"], cv2.COLOR_GRAY2RGB))
+            inputs = proc(images=pil, text=text_prompt, return_tensors="pt").to(dev)
+            with torch.amp.autocast("cuda", enabled=(dev == "cuda")):
+                outputs = sam3(**inputs)
+            res = proc.post_process_instance_segmentation(
+                outputs, threshold=0.35, mask_threshold=0.5, target_sizes=[(H, W)]
+            )[0]
+            masks = res.get("masks")
+            if masks is not None and len(masks) > 0:
+                union = (masks.any(dim=0).cpu().numpy().astype(np.uint8)) * 255
+            else:
+                union = np.zeros((H, W), dtype=np.uint8)
+            preds.append(union)
+        del sam3
+        torch.cuda.empty_cache()
+        return preds
 
-    # Build foreground / background feature prototypes from K support shots
+    # K-shot exemplar prototype baseline using frozen SAM 3 FPN features (no training)
+    img_size, mean, std = get_sam3_preprocess_params(model_id)
+    full_sam3 = Sam3Model.from_pretrained(model_id)
+    enc = full_sam3.vision_encoder.to(dev).eval()
+    del full_sam3
+    gc.collect()
+
     fg_vecs, bg_vecs = [], []
     for it in shots:
         x = torch.from_numpy(it["img"].astype(np.float32) / 255.0)[None, None].to(dev)
         gt = torch.from_numpy((it["gt"] > 0).astype(np.float32))[None, None].to(dev)
-        feat = F.normalize(_extract_4d_features(enc, _normalize_for_sam(x, enc_size)), dim=1)
+        with torch.amp.autocast("cuda", enabled=(dev == "cuda")):
+            feat = F.normalize(extract_sam3_fpn(enc, preprocess_gray_for_sam3(x, img_size, mean, std)).float(), dim=1)
         Hf, Wf = feat.shape[-2:]
         m_small = F.interpolate(gt, size=(Hf, Wf), mode="area")[0, 0]
-        f_flat = feat[0].permute(1, 2, 0)  # (Hf, Wf, C)
+        f_hwc = feat[0].permute(1, 2, 0)
         if (m_small > 0.25).any():
-            fg_vecs.append(f_flat[m_small > 0.25].mean(dim=0))
+            fg_vecs.append(f_hwc[m_small > 0.25].mean(dim=0))
         if (m_small < 0.05).any():
-            bg_vecs.append(f_flat[m_small < 0.05].mean(dim=0))
+            bg_vecs.append(f_hwc[m_small < 0.05].mean(dim=0))
 
     proto_fg = F.normalize(torch.stack(fg_vecs).mean(dim=0), dim=0)
     proto_bg = F.normalize(torch.stack(bg_vecs).mean(dim=0), dim=0)
 
     preds = []
-    use_sam_decoder = hasattr(sam, "prompt_encoder") and hasattr(sam, "mask_decoder") and backbone == "sam_vit_b"
     for it in eval_items:
         H, W = it["img"].shape
         x = torch.from_numpy(it["img"].astype(np.float32) / 255.0)[None, None].to(dev)
-        feat_raw = _extract_4d_features(enc, _normalize_for_sam(x, enc_size))
-        feat = F.normalize(feat_raw, dim=1)[0]  # (C, Hf, Wf)
-        Hf, Wf = feat.shape[-2:]
+        with torch.amp.autocast("cuda", enabled=(dev == "cuda")):
+            feat = F.normalize(extract_sam3_fpn(enc, preprocess_gray_for_sam3(x, img_size, mean, std)).float(), dim=1)[0]
         score = (feat * proto_fg[:, None, None]).sum(0) - (feat * proto_bg[:, None, None]).sum(0)
+        up = F.interpolate(score[None, None], size=(H, W), mode="bilinear", align_corners=False)[0, 0]
+        preds.append(((up > 0.0).cpu().numpy() * 255).astype(np.uint8))
 
-        if use_sam_decoder:
-            flat = score.flatten()
-            pos_idx = torch.topk(flat, k=min(n_pos, flat.numel())).indices
-            neg_idx = torch.topk(-flat, k=min(n_neg, flat.numel())).indices
-            pts, labels = [], []
-            for idx in pos_idx.tolist():
-                ry, rx = divmod(idx, Wf)
-                pts.append([(rx + 0.5) * (enc_size / Wf), (ry + 0.5) * (enc_size / Hf)])
-                labels.append(1)
-            for idx in neg_idx.tolist():
-                ry, rx = divmod(idx, Wf)
-                pts.append([(rx + 0.5) * (enc_size / Wf), (ry + 0.5) * (enc_size / Hf)])
-                labels.append(0)
-            input_points = torch.tensor([[pts]], dtype=torch.float32, device=dev)
-            input_labels = torch.tensor([[labels]], dtype=torch.long, device=dev)
-            out = sam(
-                image_embeddings=feat_raw,
-                input_points=input_points,
-                input_labels=input_labels,
-                multimask_output=False,
-            )
-            low_res = out.pred_masks[:, 0]  # (1, 1, 256, 256)
-            prob = torch.sigmoid(F.interpolate(low_res, size=(H, W), mode="bilinear", align_corners=False))[0, 0]
-            preds.append(((prob > 0.5).cpu().numpy() * 255).astype(np.uint8))
-        else:
-            up = F.interpolate(score[None, None], size=(H, W), mode="bilinear", align_corners=False)[0, 0]
-            preds.append(((up > 0.0).cpu().numpy() * 255).astype(np.uint8))
+    del enc
+    torch.cuda.empty_cache()
     return preds
 
 
@@ -297,13 +293,12 @@ def sample_crops(items: list[dict], bs: int, size: int, rng: np.random.Generator
     return to_t(xs), to_t(ys)
 
 
-def train_connectsam(
+def train_connectsam3(
     shots: list[dict],
     use_cldice: bool,
     seed: int,
     dev: str,
-    backbone: str,
-    model_id: str | None,
+    model_id: str,
     steps: int,
     lora_r: int,
     alpha: float,
@@ -311,7 +306,7 @@ def train_connectsam(
     crop_size: int,
     bs: int,
     lr: float,
-) -> ConnectSAM:
+) -> ConnectSAM3:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
@@ -321,11 +316,11 @@ def train_connectsam(
         if "_fg" not in it:
             it["_fg"] = np.argwhere(it["gt"] > 0)
 
-    model = ConnectSAM(backbone=backbone, model_id=model_id, lora_r=lora_r, lora_alpha=2.0 * lora_r).to(dev)
+    model = ConnectSAM3(model_id=model_id, lora_r=lora_r, lora_alpha=2.0 * lora_r).to(dev)
     trainable = [p for p in model.parameters() if p.requires_grad]
     n_train = sum(p.numel() for p in trainable)
     n_tot = sum(p.numel() for p in model.parameters())
-    print(f"  LoRA layers={model.n_lora} | trainable={n_train/1e6:.2f}M / {n_tot/1e6:.2f}M ({100*n_train/n_tot:.2f}%)", flush=True)
+    print(f"  SAM 3 LoRA layers={model.n_lora} | trainable={n_train/1e6:.2f}M / {n_tot/1e6:.2f}M ({100*n_train/n_tot:.2f}%)", flush=True)
 
     opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr * 0.05)
@@ -360,7 +355,7 @@ def _hann2d(h: int, w: int) -> np.ndarray:
 
 @torch.no_grad()
 def predict_model(
-    model: ConnectSAM,
+    model: ConnectSAM3,
     items: list[dict],
     dev: str,
     tile_size: int = 0,
@@ -401,7 +396,7 @@ def predict_model(
 
 
 def export_split_predictions(
-    model: ConnectSAM,
+    model: ConnectSAM3,
     root: str,
     splits: tuple[str, ...],
     out_dir: Path,
@@ -430,25 +425,25 @@ def main():
     ap.add_argument("--root", default="data_v2")
     ap.add_argument("--eval_split", choices=["val", "test"], default="val")
     ap.add_argument("--mode", choices=["prompt_only", "lora"], default="lora")
-    ap.add_argument("--backbone", choices=list(BACKBONE_IDS), default="sam_vit_b")
-    ap.add_argument("--model_id", default=None, help="Optional custom HF checkpoint ID")
-    ap.add_argument("--shots", type=int, nargs="+", default=[1, 3, 5])
+    ap.add_argument("--model_id", default="facebook/sam3")
+    ap.add_argument("--text_prompt", default=None, help="Optional zero-shot text prompt for --mode prompt_only")
+    ap.add_argument("--shots", type=int, nargs="+", default=[1, 5, 10])
     ap.add_argument("--seeds", type=int, default=3)
     ap.add_argument("--steps", type=int, default=150)
     ap.add_argument("--lora_r", type=int, default=8)
     ap.add_argument("--alpha", type=float, default=0.5)
     ap.add_argument("--skel_iters", type=int, default=4)
     ap.add_argument("--crop_size", type=int, default=256)
-    ap.add_argument("--bs", type=int, default=2)
+    ap.add_argument("--bs", type=int, default=1)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--tile_size", type=int, default=0, help="0=full image, >0=overlapping uniform tiling")
     ap.add_argument("--tile_overlap", type=int, default=128)
     ap.add_argument("--export_pred_dir", default=None, help="Export val+test masks for graph_tamper_pipeline.py")
-    ap.add_argument("--out", default="connectsam_results.json")
+    ap.add_argument("--out", default="connectsam3_results.json")
     a = ap.parse_args()
 
     dev = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
-    print(f"Device={dev} | mode={a.mode} | backbone={a.backbone} | root={a.root} | eval_split={a.eval_split}")
+    print(f"Device={dev} | mode={a.mode} | model={a.model_id} | root={a.root} | eval_split={a.eval_split}")
 
     train_items = load_split(a.root, "train")
     eval_items = load_split(a.root, a.eval_split)
@@ -460,10 +455,10 @@ def main():
             for s in range(a.seeds):
                 rng = np.random.default_rng(1000 + s)
                 shots = [train_items[int(i)] for i in rng.choice(len(train_items), min(K, len(train_items)), replace=False)]
-                preds = run_prompt_only_baseline(shots, eval_items, a.backbone, a.model_id, dev)
+                preds = run_sam3_prompt_only(shots, eval_items, a.model_id, dev, text_prompt=a.text_prompt)
                 res = cluster_bootstrap(per_board_table(eval_items, preds))
                 per_seed.append(res)
-                print(f"K={K} prompt_only seed={s}: {fmt(res)}", flush=True)
+                print(f"K={K} sam3_prompt_only seed={s}: {fmt(res)}", flush=True)
             results["runs"][f"K{K}_prompt_only"] = per_seed
             continue
 
@@ -473,8 +468,8 @@ def main():
             for s in range(a.seeds):
                 rng = np.random.default_rng(1000 + s)
                 shots = [train_items[int(i)] for i in rng.choice(len(train_items), min(K, len(train_items)), replace=False)]
-                model = train_connectsam(
-                    shots, use_cl, s, dev, a.backbone, a.model_id,
+                model = train_connectsam3(
+                    shots, use_cl, s, dev, a.model_id,
                     a.steps, a.lora_r, a.alpha, a.skel_iters, a.crop_size, a.bs, a.lr,
                 )
                 preds = predict_model(model, eval_items, dev, tile_size=a.tile_size, tile_overlap=a.tile_overlap)
@@ -488,6 +483,9 @@ def main():
                     exp_dir = Path(a.export_pred_dir) / f"K{K}_{name}_seed{s}"
                     export_split_predictions(model, a.root, ("val", "test"), exp_dir, dev, a.tile_size, a.tile_overlap)
                     print(f"  Exported val+test masks to {exp_dir}", flush=True)
+
+                del model
+                torch.cuda.empty_cache()
             results["runs"][f"K{K}_{name}"] = per_seed
 
         deltas = [paired_bootstrap(tables["lora_plain"][s], tables["lora_cldice"][s]) for s in range(a.seeds)]
@@ -495,7 +493,7 @@ def main():
         d_br = [d["delta_broken_rate"]["est"] * 100 for d in deltas]
         d_io = [d["delta_iou"]["est"] for d in deltas]
         print(
-            f"*** PAIRED K={K} (clDice - plain): Δbroken {np.mean(d_br):+.1f}pp ± {np.std(d_br):.1f}pp | "
+            f"*** PAIRED K={K} (SAM3+LoRA+clDice - plain): Δbroken {np.mean(d_br):+.1f}pp ± {np.std(d_br):.1f}pp | "
             f"ΔIoU {np.mean(d_io):+.3f} ± {np.std(d_io):.3f} ***\n"
         )
 

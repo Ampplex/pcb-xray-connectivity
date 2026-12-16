@@ -9,7 +9,7 @@ A synthetic 2-layer PCB X-ray/CT generator and topology-aware evaluation suite b
 - `cldice_experiment.py`: Few-shot U-Net benchmark comparing `BCE + Dice` vs. `BCE + Dice + soft-clDice` at 1, 3, and 5 shots.
 - `graph_tamper_pipeline.py`: Skeleton repair, multi-layer NetworkX connectivity graph extraction, clean-vs-clean calibration, and RQ3 tamper detection benchmark.
 - `prepare_segpcbx.py`: Inspector and converter for PhysicalDB SegPCBX (COCO JSON) into the unified board/layer + simulated-tamper schema.
-- `connectsam_lora.py`: Frozen SAM + LoRA + soft-clDice few-shot segmentation, exemplar prompt-only baseline, Hann-blended tiling, and mask export.
+- `connectsam_lora.py`: Frozen SAM 3 (`facebook/sam3`) + LoRA + soft-clDice few-shot segmentation, prompt-only SAM 3 baseline, Hann-blended tiling, and mask export.
 - `sweep_baselines.py`: Evaluates Otsu, Otsu+opening, and fixed-threshold baselines across datasets and synthetic degradation sweeps.
 - `fewshot_unet.py`: Trains and evaluates 1-, 3-, and 5-shot PyTorch U-Net models (`UNetSmall`) on held-out layers.
 - `eval_sam3.py`: Prompt-only SAM 3 evaluation harness supporting `facebookresearch/sam3`, Hugging Face `Sam3Model` (`transformers`), `ultralytics`, and directory evaluation (`eval_dir`).
@@ -17,12 +17,14 @@ A synthetic 2-layer PCB X-ray/CT generator and topology-aware evaluation suite b
 - `visualize_and_report.py`: Generates clean/tampered board overviews and pixel-gap error overlays.
 - `test_synth_pcb.py`: Unit tests for `iou()`, `conn_metrics()`, byte-identical regression, split disjointness, and randomized tamper transitions.
 
-## Google Colab GPU Workflow (`data_v2` & ConnectSAM)
+## Google Colab GPU Workflow (`data_v2` & SAM 3 ConnectSAM)
 
 ```bash
 git clone https://github.com/Ampplex/pcb-xray-connectivity.git
 cd pcb-xray-connectivity
-pip install -q transformers accelerate networkx scikit-image scipy opencv-python-headless
+pip install -q -U transformers accelerate huggingface_hub networkx scikit-image scipy opencv-python-headless
+# Accept Meta terms on https://huggingface.co/facebook/sam3 and authenticate:
+python3 -c "from huggingface_hub import login; login()"
 
 # 1. Generate 100 randomized boards (60 train / 20 val / 20 test)
 python3 synth_pcb.py --out data_v2 --n 100 --seed 3 --randomize
@@ -35,13 +37,13 @@ python3 graph_tamper_pipeline.py --root data_v2 --split test --pred_mode otsu
 # 3. Run 5-seed U-Net baseline vs. clDice on val
 python3 cldice_experiment.py --root data_v2 --eval_split val --seeds 5 --steps 400 --shots 1 3 5 --out results_val_unet.json
 
-# 4. Run ConnectSAM prompt-only and LoRA experiments
-python3 connectsam_lora.py --root data_v2 --mode prompt_only --backbone sam_vit_b --shots 1 3 5 --seeds 3 --eval_split test --out results_test_prompt.json
-python3 connectsam_lora.py --root data_v2 --mode lora --backbone sam_vit_b --shots 1 3 5 --seeds 3 --steps 150 --lora_r 8 --alpha 0.5 --eval_split test --export_pred_dir preds_connectsam --out results_test_connectsam.json
+# 4. Run SAM 3 prompt-only and SAM 3 + LoRA experiments
+python3 connectsam_lora.py --root data_v2 --mode prompt_only --shots 1 5 10 --seeds 3 --eval_split test --out results_sam3_prompt.json
+python3 connectsam_lora.py --root data_v2 --mode lora --shots 1 5 10 --seeds 3 --steps 150 --lora_r 8 --alpha 0.5 --bs 1 --eval_split test --export_pred_dir preds_sam3 --out results_sam3_lora.json
 
-# 5. End-to-end RQ3 tamper detection on ConnectSAM outputs
-python3 graph_tamper_pipeline.py --root data_v2 --split test --pred_mode dir --pred_dir preds_connectsam/K5_lora_plain_seed0
-python3 graph_tamper_pipeline.py --root data_v2 --split test --pred_mode dir --pred_dir preds_connectsam/K5_lora_cldice_seed0
+# 5. End-to-end RQ3 tamper detection on SAM 3 predictions
+python3 graph_tamper_pipeline.py --root data_v2 --split test --pred_mode dir --pred_dir preds_sam3/K5_lora_plain_seed0
+python3 graph_tamper_pipeline.py --root data_v2 --split test --pred_mode dir --pred_dir preds_sam3/K5_lora_cldice_seed0
 ```
 
 ## Quickstart
