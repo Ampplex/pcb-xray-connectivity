@@ -106,12 +106,18 @@ def get_sam3_preprocess_params(model_id: str) -> tuple[int, list[float], list[fl
     proc = Sam3Processor.from_pretrained(model_id)
     ip = proc.image_processor
     size_cfg = getattr(ip, "size", 1008)
-    if isinstance(size_cfg, dict):
-        img_size = int(size_cfg.get("height", size_cfg.get("longest_edge", 1008)))
-    else:
+    if isinstance(size_cfg, (int, float)):
         img_size = int(size_cfg)
-    mean = list(getattr(ip, "image_mean", [0.5, 0.5, 0.5]))
-    std = list(getattr(ip, "image_std", [0.5, 0.5, 0.5]))
+    elif getattr(size_cfg, "height", None) is not None:
+        img_size = int(size_cfg.height)
+    elif getattr(size_cfg, "longest_edge", None) is not None:
+        img_size = int(size_cfg.longest_edge)
+    elif hasattr(size_cfg, "get"):
+        img_size = int(size_cfg.get("height") or size_cfg.get("longest_edge") or 1008)
+    else:
+        img_size = 1008
+    mean = list(getattr(ip, "image_mean", None) or [0.5, 0.5, 0.5])
+    std = list(getattr(ip, "image_std", None) or [0.5, 0.5, 0.5])
     return img_size, mean, std
 
 
