@@ -1,0 +1,115 @@
+{
+  "config": {
+    "root": "data_v2",
+    "eval_split": "val",
+    "mode": "lora",
+    "model_id": "facebook/sam3",
+    "text_prompt": null,
+    "shots": [
+      1
+    ],
+    "seeds": 1,
+    "steps": 20,
+    "lora_r": 8,
+    "alpha": 0.5,
+    "skel_iters": 4,
+    "crop_size": 256,
+    "bs": 1,
+    "lr": 0.001,
+    "tile_size": 0,
+    "tile_overlap": 128,
+    "export_pred_dir": "preds_sanity_sam3",
+    "out": "sanity_sam3.json"
+  },
+  "runs": {
+    "K1_lora_plain": [
+      {
+        "broken_rate": {
+          "est": 0.010752688172043012,
+          "ci95": [
+            0.0,
+            0.02717391304347826
+          ]
+        },
+        "merged_rate": {
+          "est": 0.0,
+          "ci95": [
+            0.0,
+            0.0
+          ]
+        },
+        "iou": {
+          "est": 0.7527554692658671,
+          "ci95": [
+            0.7383105115846282,
+            0.7659966004127735
+          ]
+        },
+        "counts": {
+          "broken": 2,
+          "merged": 0,
+          "gt_components": 186,
+          "boards": 20
+        }
+      }
+    ],
+    "K1_lora_cldice": [
+      {
+        "broken_rate": {
+          "est": 0.0,
+          "ci95": [
+            0.0,
+            0.0
+          ]
+        },
+        "merged_rate": {
+          "est": 0.0,
+          "ci95": [
+            0.0,
+            0.0
+          ]
+        },
+        "iou": {
+          "est": 0.7104204600541689,
+          "ci95": [
+            0.6949381336217224,
+            0.7250326624738046
+          ]
+        },
+        "counts": {
+          "broken": 0,
+          "merged": 0,
+          "gt_components": 186,
+          "boards": 20
+        }
+      }
+    ]
+  },
+  "paired_deltas": {
+    "K1": [
+      {
+        "delta_broken_rate": {
+          "est": -0.010752688172043012,
+          "ci95": [
+            -0.02717391304347826,
+            0.0
+          ]
+        },
+        "delta_merged_rate": {
+          "est": 0.0,
+          "ci95": [
+            0.0,
+            0.0
+          ]
+        },
+        "delta_iou": {
+          "est": -0.042335009211698124,
+          "ci95": [
+            -0.04482877195896469,
+            -0.039879061630258235
+          ]
+        }
+      }
+    ]
+  }
+}
