@@ -107,7 +107,7 @@ Evaluated on `12` simulated bridges and `6` simulated cuts across the `3` held-o
 - **SAM 3 + LoRA outperforms baselines on real CT scans:** Tuning only `0.24%` of vision-encoder parameters reaches `0.911 ± 0.013` FG IoU (`1.8%` `cp_leak`) at `K=10`, whereas Otsu (`0.163` IoU, `100.0%` `cp_leak`), 300-step 4-class U-Net (`0.425` IoU), and zero-shot Prompt-only SAM 3 (`0.572` IoU, `13.3%` `cp_leak`) struggle with copper pours and CT texture.
 - **Tiled inference improves precision and stability:** At `K=5`, `tile=288` raises FG IoU by `+0.038` (`0.849 → 0.887`), halves seed variance (`±0.021 → ±0.011`), and halves false merges (`4.7% → 2.3%`) relative to full-frame (`tile=0`).
 - **Negative finding on `soft-clDice`:** Across `K=1, 5, 10` (both `tile=288` and `tile=0`), adding `soft-clDice` gave no consistent improvement over balanced cross-entropy plain LoRA on `pcb9`.
-- **RQ3 cut-blindness & clean-board FA:** While oracle GT graph diffs score `1.000` F1 (`0/3` clean FA), single-image segmentation tends to inpaint over small simulated cuts (`1/6–2/6` cut recall) and diffing predicted masks directly against human GT triggers `3/3` clean-region false alarms; class-preserving `--repair` preserves pad/via anchors (`57.0–101.7`) without lifting tamper F1.
+- **RQ3 cut-blindness & clean-board FA:** While oracle GT graph diffs score `1.000` F1 (`0/3` clean FA), single-image segmentation often predicts foreground/via continuity across small simulated cuts (`1/6–2/6` cut recall, bridging the gap as a green `via` blob in `overlay3`) and diffing predicted masks directly against human GT triggers `3/3` clean-region false alarms; class-preserving `--repair` preserves pad/via anchors (`57.0–101.7`) without lifting tamper F1.
 
 ---
 
@@ -134,6 +134,7 @@ python3 connectsam_lora.py --root data_segpcbx --mode lora --num_classes 4 --cld
 # 4. Run multi-layer NetworkX tamper detection and regenerate charts/tables
 python3 graph_tamper_pipeline.py --root data_segpcbx --split test --pred_mode oracle --out results/segpcbx_v2_1/tamper/tamper_oracle.json
 python3 graph_tamper_pipeline.py --root data_segpcbx --split test --pred_mode dir --pred_dir preds_segpcbx_final/K10_lora_plain_seed0 --out results/segpcbx_v2_1/tamper/tamper_K10_lora_plain_seed0_norepair.json
+# Pass --pred_dir preds_segpcbx_final/K10_lora_plain_seed0 below as well if regenerating visual overlays (overlay1..overlay3)
 python3 generate_benchmarks.py --data_root data_segpcbx --results_dir results/segpcbx_v2_1 --tamper_dir results/segpcbx_v2_1/tamper --out_dir figures_segpcbx
 ```
 
@@ -150,5 +151,5 @@ python3 generate_benchmarks.py --data_root data_segpcbx --results_dir results/se
 
 - **Limited real-board coverage (`pcb9` intra-board scope):** Public SegPCBX annotations covered one deduplicated 4-layer PCB (`pcb9`), so splits measure intra-board regional generalization (`10 train / 3 val / 3 test`) rather than cross-board transfer across distinct PCB designs (cross-board results across 100 synthetic PCBs are in [`BENCHMARK_SYNTHETIC.md`](BENCHMARK_SYNTHETIC.md)).
 - **Weak connectivity ground truth & class imbalance:** Net connectivity ground truth is derived from human COCO annotation masks, so label noise propagates into net metrics; pads represent `~1.4%` of pixels and remain the primary per-class bottleneck (`0.499` Pad IoU vs. `0.923` Via IoU at `K=10`).
-- **Semi-synthetic tampers & cut-blindness:** SegPCBX tampers (`12` bridges + `6` cuts) are image-space edits (`add via` and `remove pad` tampers remain future work), so RQ3 demonstrates feasibility under simulated edits rather than physically manufactured Trojans; single-image segmentation also struggles with small cuts (`1/6–2/6` cut recall) and triggers `3/3` clean-region false alarms when diffed directly against human GT.
+- **Semi-synthetic tampers & cut-blindness:** SegPCBX tampers (`12` bridges + `6` cuts) are image-space edits (`add via` and `remove pad` tampers remain future work), so RQ3 demonstrates feasibility under simulated edits rather than physically manufactured Trojans; single-image segmentation misses most small cuts (`1/6–2/6` cut recall, predicting foreground/via bridges across gaps in `overlay3`) and triggers `3/3` clean-region false alarms when diffed directly against human GT.
 - **Few-shot scope & novelty positioning:** All segmentation runs report `3` random seeds per shot count (`K=1, 5, 10`), and RQ3 tamper checks use `seed=0` predicted masks; parameter-efficient SAM adaptation builds on existing PCB X-ray SAM work, focusing novelty specifically on circuit-connectivity metrics and downstream multi-layer graph tamper verification.
