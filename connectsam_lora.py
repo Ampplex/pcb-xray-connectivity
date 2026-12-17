@@ -20,7 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import Sam3Model, Sam3Processor
 
-from eval_protocol import cluster_bootstrap, fmt, load_split, paired_bootstrap, per_board_table
+from eval_protocol import cluster_bootstrap, fmt, load_gray_u8, load_split, paired_bootstrap, per_board_table
 
 
 # =====================================================================
@@ -338,6 +338,7 @@ def train_connectsam3(
     lr: float,
     warmup_steps: int = 15,
     num_classes: int = 1,
+    cldice_target: str = "trace",
 ) -> ConnectSAM3:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
@@ -390,9 +391,14 @@ def train_connectsam3(
                 loss = F.cross_entropy(logit, y) + multiclass_dice_loss(probs, y)
                 if use_cldice and step >= warm_end:
                     ramp = min(1.0, (step - warm_end + 1) / max(1, steps // 4))
-                    fg_prob = (1.0 - probs[:, 0:1]).clamp(0.0, 1.0)
-                    fg_gt = (y > 0).float().unsqueeze(1)
-                    loss = loss + (alpha * ramp) * cl_dice_loss(fg_prob, fg_gt, iters=skel_iters)
+                    if cldice_target == "trace":
+                        cl_prob = probs[:, 1:2].clamp(0.0, 1.0)
+                        cl_gt = (y == 1).float().unsqueeze(1)
+                    else:
+                        cl_prob = (1.0 - probs[:, 0:1]).clamp(0.0, 1.0)
+                        cl_gt = (y > 0).float().unsqueeze(1)
+                    if cl_gt.sum() > 0:
+                        loss = loss + (alpha * ramp) * cl_dice_loss(cl_prob, cl_gt, iters=skel_iters)
 
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
@@ -520,7 +526,7 @@ def export_split_predictions(
         if b.get("split") not in splits:
             continue
         for _, info in b["layers"].items():
-            img = cv2.imread(str(root_p / info["image"]), cv2.IMREAD_GRAYSCALE)
+            img = load_gray_u8(root_p / info["image"])
             prob = predict_probs(model, [{"img": img}], dev, tile_size=tile_size, tile_overlap=tile_overlap)[0]
             pred = probs_to_masks([prob], tau, binary_output=binary_out)[0]
             cv2.imwrite(str(out_dir / Path(info["mask"]).name), pred)
@@ -547,6 +553,7 @@ def main():
     ap.add_argument("--bs", type=int, default=1)
     ap.add_argument("--lr", type=float, default=5e-4)
     ap.add_argument("--num_classes", type=int, default=1, help="1=binary (data_v2), 4=SegPCBX (bg/trace/pad/via)")
+    ap.add_argument("--cldice_target", choices=["trace", "fg"], default="trace", help="Channel for 4-class soft-clDice")
     ap.add_argument("--tile_size", type=int, default=256, help="0=full image, >0=Hann-blended tiling (default 256)")
     ap.add_argument("--tile_overlap", type=int, default=64)
     ap.add_argument("--no_calib", action="store_true", help="Disable val threshold sweep and lock tau=0.50")
@@ -589,7 +596,7 @@ def main():
                 model = train_connectsam3(
                     shots, use_cl, s, dev, a.model_id,
                     a.steps, a.lora_r, a.alpha, a.skel_iters, a.crop_size, a.bs, a.lr,
-                    warmup_steps=a.warmup_steps, num_classes=a.num_classes,
+                    warmup_steps=a.warmup_steps, num_classes=a.num_classes, cldice_target=a.cldice_target,
                 )
 
                 if a.no_calib:
@@ -605,12 +612,19 @@ def main():
                     if (a.eval_split == "val" and v_probs is not None)
                     else predict_probs(model, eval_items, dev, tile_size=a.tile_size, tile_overlap=a.tile_overlap)
                 )
-                preds = probs_to_masks(eval_probs, tau, binary_output=True)
+                preds = probs_to_masks(eval_probs, tau, binary_output=(a.num_classes == 1))
                 tbl = per_board_table(eval_items, preds)
                 res = cluster_bootstrap(tbl)
                 tables[name].append(tbl)
                 per_seed.append(res)
                 print(f"K={K} {name:12s} seed={s} (tau={tau:.2f}): {fmt(res)}", flush=True)
+                if "per_class_iou" in res:
+                    pc = res["per_class_iou"]
+                    print(
+                        f"    per-class IoU: trace={pc['trace']:.3f} | pad={pc['pad']:.3f} | "
+                        f"via={pc['via']:.3f} | macro={pc['macro_fg']:.3f}",
+                        flush=True,
+                    )
 
                 if a.export_pred_dir and s == 0:
                     exp_dir = Path(a.export_pred_dir) / f"K{K}_{name}_seed{s}"

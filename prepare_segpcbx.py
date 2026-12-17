@@ -22,6 +22,8 @@ import numpy as np
 from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
 
+from eval_protocol import load_gray_u8
+
 try:
     from pycocotools import mask as coco_mask_utils
 except ImportError:
@@ -242,28 +244,77 @@ def inject_bridge(
 
 
 # --------------------------------------------------------------- Grouping
-def infer_board_key(file_name: str) -> str:
+def infer_board_key(file_name: str, rel_path: str | None = None) -> str:
     stem = Path(file_name).stem
-    # Strip trailing slice/layer numbers like _L0, _layer03, _slice_12, _004
-    cleaned = re.sub(r"([_\-]?(layer|slice|z|l)?[_\-]?\d+)$", "", stem, flags=re.IGNORECASE)
+    m = re.search(r"(pcb[_\-]?\d+|board[_\-]?\d+)", stem, flags=re.IGNORECASE)
+    if m:
+        return m.group(1).lower().replace("-", "_")
+    if rel_path:
+        m2 = re.search(r"(pcb[_\-]?\d+|board[_\-]?\d+)", rel_path, flags=re.IGNORECASE)
+        if m2:
+            return m2.group(1).lower().replace("-", "_")
+    cleaned = re.sub(
+        r"([_\-]?(layer|slice|top|bottom|bot|z|l)?[_\-]?\d+)+$",
+        "",
+        stem,
+        flags=re.IGNORECASE,
+    )
     return cleaned if cleaned else "segpcbx_board0"
 
 
-def tile_quadrants(img: np.ndarray, conn: np.ndarray, full6: np.ndarray, max_dim: int = 1024):
-    """If the release has very few huge slices, split into non-overlapping regions to prevent leakage."""
+def infer_layer_num(file_name: str) -> int | None:
+    m = re.search(r"(?:^|[_\-])(?:layer|l)[_\-]?(\d+)", Path(file_name).stem, flags=re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+
+def resolve_image_path_safe(
+    raw_dir: Path,
+    json_path: Path,
+    file_name: str,
+    rel_index: dict[str, Path],
+    unique_name_index: dict[str, Path],
+    fallback_index: dict[str, Path],
+) -> Path | None:
+    norm = Path(file_name).as_posix().lstrip("./")
+    for cand in (json_path.parent / norm, raw_dir / norm, raw_dir / "layer_images" / Path(norm).name):
+        if cand.is_file():
+            return cand
+    if norm in rel_index:
+        return rel_index[norm]
+    base = Path(norm).name
+    if base in unique_name_index:
+        return unique_name_index[base]
+    return resolve_image_path(raw_dir, json_path, file_name, fallback_index)
+
+
+def tile_grid(img: np.ndarray, conn: np.ndarray, full6: np.ndarray, grid: int):
+    """Slice a full layer image into a non-overlapping grid x grid of native-resolution tiles."""
     H, W = img.shape
-    rows = max(1, math.ceil(H / max_dim))
-    cols = max(1, math.ceil(W / max_dim))
-    if rows == 1 and cols == 1 and H >= 512 and W >= 512:
-        rows, cols = 2, 2
+    rh, cw = H // grid, W // grid
     crops = []
-    rh, cw = H // rows, W // cols
-    for r in range(rows):
-        for c in range(cols):
-            y0, y1 = r * rh, (r + 1) * rh if r < rows - 1 else H
-            x0, x1 = c * cw, (c + 1) * cw if c < cols - 1 else W
-            crops.append((f"q{r}{c}", img[y0:y1, x0:x1], conn[y0:y1, x0:x1], full6[y0:y1, x0:x1]))
+    for r in range(grid):
+        for c in range(grid):
+            y0, y1 = r * rh, (r + 1) * rh if r < grid - 1 else H
+            x0, x1 = c * cw, (c + 1) * cw if c < grid - 1 else W
+            crops.append((f"c{r}{c}", r, c, img[y0:y1, x0:x1], conn[y0:y1, x0:x1], full6[y0:y1, x0:x1]))
     return crops
+
+
+def contiguous_grid_splits(grid: int) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
+    """Opposite-corner contiguous blocks for val and test to minimize shared perimeter with train."""
+    if grid == 4:
+        val_rc = {(0, 2), (0, 3), (1, 3)}      # 3 boards (12 layers)
+        test_rc = {(2, 0), (3, 0), (3, 1)}     # 3 boards (12 layers)
+    elif grid == 3:
+        val_rc = {(0, 2), (1, 2)}              # 2 boards (8 layers)
+        test_rc = {(2, 0), (2, 1)}             # 2 boards (8 layers)
+    elif grid == 2:
+        val_rc = {(0, 1)}
+        test_rc = {(1, 0)}
+    else:
+        val_rc = {(0, grid - 1)}
+        test_rc = {(grid - 1, 0)}
+    return val_rc, test_rc
 
 
 # -------------------------------------------------------------------- Main
@@ -273,7 +324,10 @@ def main():
     ap.add_argument("--out_dir", default="data_segpcbx")
     ap.add_argument("--inspect", action="store_true", help="Only inspect COCO JSONs and exit")
     ap.add_argument("--balls_as_pads", action="store_true", help="Map solder balls into pad class (2)")
-    ap.add_argument("--max_dim", type=int, default=1024, help="Tile images larger than max_dim")
+    ap.add_argument("--grid", type=int, default=4, help="Intra-board spatial grid NxN (default 4 -> 16 tiles)")
+    ap.add_argument("--split_mode", choices=["auto", "intra_board", "cross_board"], default="auto")
+    ap.add_argument("--keep_duplicate_slices", action="store_true", help="Keep adjacent near-duplicate CT slices")
+    ap.add_argument("--max_dim", type=int, default=1024, help="Auto-grid trigger threshold")
     ap.add_argument("--seed", type=int, default=42)
     args = ap.parse_args()
 
@@ -281,10 +335,14 @@ def main():
     jsons = find_coco_jsons(raw_dir)
     assert jsons, f"No COCO JSON files found under {raw_dir}"
 
-    file_index = {}
+    rel_index = {}
+    by_name = defaultdict(list)
     for ext in ("*.png", "*.jpg", "*.jpeg", "*.tif", "*.tiff", "*.bmp"):
         for p in raw_dir.rglob(ext):
-            file_index[p.name] = p
+            rel_index[p.relative_to(raw_dir).as_posix()] = p
+            by_name[p.name].append(p)
+    unique_name_index = {k: v[0] for k, v in by_name.items() if len(v) == 1}
+    fallback_index = {k: v[0] for k, v in by_name.items()}
 
     records = []
     cat_counts = Counter()
@@ -300,7 +358,8 @@ def main():
             cat_counts[id_to_name.get(a["category_id"], str(a["category_id"]))] += 1
 
         for im in coco["images"]:
-            ip = resolve_image_path(raw_dir, jp, im["file_name"], file_index)
+            ip = resolve_image_path_safe(raw_dir, jp, im["file_name"], rel_index, unique_name_index, fallback_index)
+            rel_str = ip.relative_to(raw_dir).as_posix() if ip is not None else im["file_name"]
             resolutions[(im.get("height"), im.get("width"))] += 1
             records.append({
                 "json": jp,
@@ -308,7 +367,8 @@ def main():
                 "file_name": im["file_name"],
                 "anns": anns_by_img[im["id"]],
                 "cat_map": cat_map,
-                "board_key": infer_board_key(im["file_name"]),
+                "board_key": infer_board_key(im["file_name"], rel_str),
+                "layer_num": infer_layer_num(im["file_name"]),
             })
 
     print(f"Found {len(jsons)} COCO JSON(s), {len(records)} image records under {raw_dir}")
@@ -330,52 +390,114 @@ def main():
 
     rng = np.random.default_rng(args.seed)
 
-    # Build board-level entries; fall back to non-overlapping region splits if < 5 boards
     boards_raw = defaultdict(list)
     for r in valid:
         boards_raw[r["board_key"]].append(r)
 
-    samples = []
-    use_quadrant_split = len(boards_raw) < 5 and len(valid) < 10
-    if use_quadrant_split:
-        print("Note: Few unique boards/layers detected; splitting into non-overlapping quadrants to prevent leakage.")
-
+    # Deduplicate near-identical adjacent slices per (board_key, layer_num)
+    deduped_boards = {}
     for bkey, recs in sorted(boards_raw.items()):
-        recs = sorted(recs, key=lambda r: r["file_name"])
-        for l_idx, r in enumerate(recs):
-            img = cv2.imread(str(r["img_path"]), cv2.IMREAD_GRAYSCALE)
-            assert img is not None, f"Failed reading {r['img_path']}"
-            h, w = img.shape
-            conn, full6 = rasterize_annotations(r["anns"], r["cat_map"], h, w, balls_as_pads=args.balls_as_pads)
-            if use_quadrant_split or max(h, w) > args.max_dim:
-                for qid, qi, qc, qf in tile_quadrants(img, conn, full6, max_dim=args.max_dim):
-                    if (qc > 0).sum() < 50:
-                        continue
-                    samples.append((f"{bkey}_{qid}_L{l_idx}", 0, qi, qc, qf))
-            else:
-                samples.append((bkey, l_idx, img, conn, full6))
-
-    # Group back by board_id and assign train / val / test splits (50 / 25 / 25)
-    by_board = defaultdict(list)
-    for bid, l_idx, img, conn, full6 in samples:
-        by_board[bid].append((l_idx, img, conn, full6))
-
-    board_ids = sorted(by_board)
-    rng.shuffle(board_ids)
-    n = len(board_ids)
-    n_train = max(1, int(round(0.5 * n)))
-    n_val = max(1, int(round(0.25 * n))) if n >= 3 else 0
-    split_map = {}
-    for i, bid in enumerate(board_ids):
-        if i < n_train:
-            split_map[bid] = "train"
-        elif i < n_train + n_val:
-            split_map[bid] = "val"
+        if args.keep_duplicate_slices:
+            kept = sorted(recs, key=lambda r: (r["layer_num"] if r["layer_num"] is not None else 10**9, r["file_name"]))
         else:
-            split_map[bid] = "test"
+            by_layer = defaultdict(list)
+            for idx, r in enumerate(recs):
+                key = r["layer_num"] if r["layer_num"] is not None else f"u{idx}"
+                by_layer[key].append(r)
+            kept = []
+            for lkey in sorted(by_layer, key=lambda x: (0, x) if isinstance(x, int) else (1, str(x))):
+                cands = sorted(by_layer[lkey], key=lambda r: (-len(r["anns"]), r["file_name"]))
+                kept.append(cands[0])
+                for dropped in cands[1:]:
+                    print(
+                        f"  Deduplicated {bkey} layer={lkey}: kept {cands[0]['file_name']} "
+                        f"({len(cands[0]['anns'])} anns), dropped {dropped['file_name']} ({len(dropped['anns'])} anns)"
+                    )
+        deduped_boards[bkey] = kept
 
-    meta = {"dataset": "SegPCBX", "class_map": {"0": "bg", "1": "trace", "2": "pad", "3": "via"}, "boards": []}
-    for bid in sorted(board_ids):
+    use_intra_grid = (
+        args.split_mode == "intra_board"
+        or (args.split_mode == "auto" and len(deduped_boards) < 5)
+    )
+    grid = args.grid if args.grid > 1 else 2
+
+    by_board = defaultdict(list)
+    grid_coords = {}
+
+    for bkey, recs in sorted(deduped_boards.items()):
+        loaded_layers = []
+        shapes = set()
+        for l_idx, r in enumerate(recs):
+            img = load_gray_u8(r["img_path"])
+            h, w = img.shape
+            shapes.add((h, w))
+            conn, full6 = rasterize_annotations(r["anns"], r["cat_map"], h, w, balls_as_pads=args.balls_as_pads)
+            loaded_layers.append((l_idx, img, conn, full6))
+
+        if use_intra_grid or any(max(h, w) > args.max_dim for h, w in shapes):
+            assert len(shapes) == 1, f"Layer size mismatch on {bkey}: {shapes} (cannot align grid across layers)"
+            for l_idx, img, conn, full6 in loaded_layers:
+                for qid, rr, cc, qi, qc, qf in tile_grid(img, conn, full6, grid=grid):
+                    bid = f"{bkey}_{qid}"
+                    by_board[bid].append((l_idx, qi, qc, qf))
+                    grid_coords[bid] = (rr, cc)
+        else:
+            for l_idx, img, conn, full6 in loaded_layers:
+                by_board[bkey].append((l_idx, img, conn, full6))
+
+    # Drop only completely empty multi-layer spatial boards
+    by_board = {
+        bid: layers
+        for bid, layers in by_board.items()
+        if sum(int((conn > 0).sum()) for _, _, conn, _ in layers) >= 50
+    }
+    board_ids = sorted(by_board)
+    assert len(board_ids) >= 3, f"Need at least 3 boards for train/val/test, found {len(board_ids)}"
+
+    split_map = {}
+    if use_intra_grid and all(bid in grid_coords for bid in board_ids):
+        val_rc, test_rc = contiguous_grid_splits(grid)
+        for bid in board_ids:
+            rc = grid_coords[bid]
+            if rc in val_rc:
+                split_map[bid] = "val"
+            elif rc in test_rc:
+                split_map[bid] = "test"
+            else:
+                split_map[bid] = "train"
+        effective_mode = f"intra_board_{grid}x{grid}_contiguous"
+    else:
+        shuffled = list(board_ids)
+        rng.shuffle(shuffled)
+        n = len(shuffled)
+        n_val = max(1, int(round(0.2 * n)))
+        n_test = max(1, int(round(0.2 * n)))
+        n_train = max(1, n - n_val - n_test)
+        for i, bid in enumerate(shuffled):
+            if i < n_train:
+                split_map[bid] = "train"
+            elif i < n_train + n_val:
+                split_map[bid] = "val"
+            else:
+                split_map[bid] = "test"
+        effective_mode = "cross_board"
+
+    split_counts = Counter(split_map.values())
+    assert split_counts["train"] > 0 and split_counts["val"] > 0 and split_counts["test"] > 0, (
+        f"Empty split detected: {dict(split_counts)}"
+    )
+
+    meta = {
+        "dataset": "SegPCBX",
+        "split_mode": effective_mode,
+        "dedup_layers": not args.keep_duplicate_slices,
+        "class_map": {"0": "bg", "1": "trace", "2": "pad", "3": "via"},
+        "boards": [],
+    }
+    cls_pixels = Counter()
+    total_pixels = 0
+
+    for bid in board_ids:
         split = split_map[bid]
         layers_dict = {}
         tampers = []
@@ -388,7 +510,10 @@ def main():
             cv2.imwrite(str(out_p / f"masks_6class/{stem}_clean.png"), full6)
             layers_dict[f"L{l_idx}_clean"] = {"image": ic_rel, "mask": mc_rel, "split": split}
 
-            # Generate image-space tampers for val/test boards
+            total_pixels += int(conn.size)
+            for c_id in (0, 1, 2, 3):
+                cls_pixels[c_id] += int((conn == c_id).sum())
+
             t_img, t_mask = img.copy(), conn.copy()
             if split in ("val", "test"):
                 t_img, t_mask, ev_cut = inject_cut(t_img, t_mask, l_idx, rng)
@@ -413,8 +538,14 @@ def main():
 
     (out_p / "meta.json").write_text(json.dumps(meta, indent=2))
     counts = Counter(b["split"] for b in meta["boards"])
+    layer_counts = Counter(b["split"] for b in meta["boards"] for k in b["layers"] if k.endswith("_clean"))
     n_tamp = sum(len(b["tampers"]) for b in meta["boards"])
-    print(f"Wrote {out_p}/meta.json | boards by split: {dict(counts)} | simulated tampers: {n_tamp}")
+    pct = {k: round(100.0 * cls_pixels[k] / max(total_pixels, 1), 2) for k in (0, 1, 2, 3)}
+    print(
+        f"Wrote {out_p}/meta.json | mode={effective_mode} | boards={dict(counts)} | "
+        f"clean_layers={dict(layer_counts)} | semi_synth_tampers={n_tamp}"
+    )
+    print(f"  Class pixel share (%): bg={pct[0]}%, trace={pct[1]}%, pad={pct[2]}%, via={pct[3]}%")
 
 
 if __name__ == "__main__":
