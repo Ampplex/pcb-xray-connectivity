@@ -149,7 +149,7 @@ python3 generate_benchmarks.py --data_root data_segpcbx --results_dir results/se
 - [`generate_benchmarks.py`](generate_benchmarks.py) — SegPCBX benchmark table, chart, and failure-overlay generator.
 - Companion synthetic generator & cross-board study: [`synth_pcb.py`](synth_pcb.py), [`test_synth_pcb.py`](test_synth_pcb.py), and [`BENCHMARK_SYNTHETIC.md`](BENCHMARK_SYNTHETIC.md).
 
-## 5. Risks, Limitations & Future Work (For Writeup)
+## 5. Risks, Limitations & Future Work
 
 - **Limited real-board coverage (`pcb9` intra-board scope):** Public SegPCBX annotations covered one deduplicated 4-layer PCB (`pcb9`), so splits measure intra-board regional generalization (`10 train / 3 val / 3 test`) rather than cross-board transfer across distinct PCB designs (cross-board results across 100 synthetic PCBs are in [`BENCHMARK_SYNTHETIC.md`](BENCHMARK_SYNTHETIC.md)).
 - **Weak connectivity ground truth & class imbalance:** Net connectivity ground truth is derived from human COCO annotation masks, so label noise propagates into net metrics; pads represent `~1.4%` of pixels and remain the primary per-class bottleneck (`0.499` Pad IoU vs. `0.923` Via IoU at `K=10`).
