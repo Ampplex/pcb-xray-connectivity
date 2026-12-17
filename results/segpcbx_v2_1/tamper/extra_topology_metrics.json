@@ -1,0 +1,38 @@
+{
+  "K1_lora_plain_seed0": {
+    "iou": 0.7976,
+    "dice": 0.885,
+    "cldice": 0.9372,
+    "betti0_mae": 4.083
+  },
+  "K1_lora_cldice_seed0": {
+    "iou": 0.8096,
+    "dice": 0.8934,
+    "cldice": 0.9212,
+    "betti0_mae": 3.583
+  },
+  "K5_lora_plain_seed0": {
+    "iou": 0.889,
+    "dice": 0.9409,
+    "cldice": 0.9276,
+    "betti0_mae": 3.0
+  },
+  "K5_lora_cldice_seed0": {
+    "iou": 0.8748,
+    "dice": 0.9328,
+    "cldice": 0.9317,
+    "betti0_mae": 3.25
+  },
+  "K10_lora_plain_seed0": {
+    "iou": 0.9263,
+    "dice": 0.9614,
+    "cldice": 0.9551,
+    "betti0_mae": 2.083
+  },
+  "K10_lora_cldice_seed0": {
+    "iou": 0.9159,
+    "dice": 0.9555,
+    "cldice": 0.9625,
+    "betti0_mae": 2.083
+  }
+}

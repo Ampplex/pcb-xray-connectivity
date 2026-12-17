@@ -140,39 +140,71 @@ def rasterize_annotations(
 
 
 # -------------------------------------------------- Image-Space Tampers
-def _estimate_bg_and_trace_stats(img: np.ndarray, mask: np.ndarray) -> tuple[float, float, float, float]:
-    bg_px = img[mask == 0]
+def _estimate_bg_and_trace_stats(
+    img: np.ndarray, mask: np.ndarray, full6: np.ndarray | None = None
+) -> tuple[float, float, float, float]:
+    bg_ref = full6 if full6 is not None else mask
+    bg_px = img[bg_ref == 0]
     tr_px = img[mask == 1] if (mask == 1).any() else img[mask > 0]
-    bg_med = float(np.median(bg_px)) if len(bg_px) else 40.0
-    bg_std = float(np.clip(np.std(bg_px), 2.0, 18.0)) if len(bg_px) else 6.0
-    tr_med = float(np.median(tr_px)) if len(tr_px) else 190.0
+    bg_med = float(np.median(bg_px)) if len(bg_px) else 20.0
+    bg_std = float(np.clip(np.std(bg_px), 2.0, 12.0)) if len(bg_px) else 6.0
+    tr_med = float(np.median(tr_px)) if len(tr_px) else 90.0
     tr_std = float(np.clip(np.std(tr_px), 2.0, 15.0)) if len(tr_px) else 8.0
     return bg_med, bg_std, tr_med, tr_std
 
 
-def inject_cut(img: np.ndarray, mask: np.ndarray, layer_idx: int, rng: np.random.Generator, radius: int = 5):
+def inject_cut(
+    img: np.ndarray,
+    mask: np.ndarray,
+    layer_idx: int,
+    rng: np.random.Generator,
+    radius: int = 6,
+    full6: np.ndarray | None = None,
+):
+    H, W = mask.shape
+    margin = radius + 8
     cu = (mask > 0).astype(np.uint8)
     n_before, _ = cv2.connectedComponents(cu, connectivity=8)
-    term_dil = cv2.dilate(((mask == 2) | (mask == 3)).astype(np.uint8), np.ones((15, 15), np.uint8))
+    term_dil = cv2.dilate(((mask == 2) | (mask == 3)).astype(np.uint8), np.ones((17, 17), np.uint8))
     skel = skeletonize(mask == 1).astype(np.uint8)
     ys, xs = np.where((skel > 0) & (term_dil == 0))
+    keep = (xs >= margin) & (xs < W - margin) & (ys >= margin) & (ys < H - margin)
+    xs, ys = xs[keep], ys[keep]
     if len(xs) == 0:
         return img, mask, None
 
-    order = rng.permutation(len(xs))[:80]
-    _, bg_std, _, _ = _estimate_bg_and_trace_stats(img, mask)
+    order = rng.permutation(len(xs))[:120]
+    bg_ref = full6 if full6 is not None else mask
+    g_bg_med, g_bg_std, _, _ = _estimate_bg_and_trace_stats(img, mask, full6=full6)
+
     for idx in order:
         cx, cy = int(xs[idx]), int(ys[idx])
-        m_new = mask.copy()
         inpaint_m = np.zeros_like(mask, dtype=np.uint8)
         cv2.circle(inpaint_m, (cx, cy), radius, 255, -1)
+
+        # Sample true dark substrate (full6 == 0) locally around the cut
+        y0, y1 = max(0, cy - 25), min(H, cy + 26)
+        x0, x1 = max(0, cx - 25), min(W, cx + 26)
+        local_bg = img[y0:y1, x0:x1][bg_ref[y0:y1, x0:x1] == 0]
+        if len(local_bg) >= 25:
+            bg_target = min(float(np.median(local_bg)), g_bg_med + 15.0)
+            bg_sigma = float(np.clip(np.std(local_bg), 2.0, 10.0))
+        else:
+            bg_target, bg_sigma = g_bg_med, g_bg_std
+
+        cut_copper = (inpaint_m > 0) & (mask == 1)
+        if cut_copper.sum() < 12:
+            continue
+        if float(np.median(img[cut_copper])) - bg_target < 20.0:
+            continue
+
+        m_new = mask.copy()
         m_new[inpaint_m > 0] = 0
         n_after, _ = cv2.connectedComponents((m_new > 0).astype(np.uint8), connectivity=8)
-        if n_after >= n_before + 1:
-            img_new = cv2.inpaint(img, inpaint_m, inpaintRadius=radius + 1, flags=cv2.INPAINT_TELEA)
-            noise = rng.normal(0.0, bg_std * 0.4, size=img.shape)
-            blended = np.clip(img_new.astype(np.float32) + noise, 0, 255).astype(np.uint8)
-            img_out = np.where(inpaint_m > 0, blended, img)
+        if n_after == n_before + 1:
+            soft = cv2.GaussianBlur((inpaint_m > 0).astype(np.float32), (3, 3), 0.7)
+            fill = np.clip(rng.normal(bg_target, bg_sigma * 0.4, size=img.shape), 0, 255)
+            img_out = np.clip(img.astype(np.float32) * (1.0 - soft) + fill * soft, 0, 255).astype(np.uint8)
             event = {
                 "type": "cut",
                 "layer": layer_idx,
@@ -192,14 +224,18 @@ def inject_bridge(
     min_dist: float = 8.0,
     max_dist: float = 32.0,
     width: int = 3,
+    full6: np.ndarray | None = None,
+    avoid_center: tuple[float, float] | None = None,
+    avoid_radius: float = 35.0,
 ):
+    H, W = mask.shape
     cu = (mask > 0).astype(np.uint8)
     n_before, lab, stats, _ = cv2.connectedComponentsWithStats(cu, connectivity=8)
     valid_cids = [c for c in range(1, n_before) if stats[c, cv2.CC_STAT_AREA] >= 30]
     if len(valid_cids) < 2:
         return img, mask, None
 
-    _, _, tr_med, tr_std = _estimate_bg_and_trace_stats(img, mask)
+    _, _, tr_med, tr_std = _estimate_bg_and_trace_stats(img, mask, full6=full6)
     rng.shuffle(valid_cids)
     for i in range(min(len(valid_cids), 15)):
         c1 = valid_cids[i]
@@ -220,6 +256,11 @@ def inject_bridge(
                 continue
             p1 = (int(round(pts1[k_best, 0])), int(round(pts1[k_best, 1])))
             p2 = (int(round(pts2[int(idxs[k_best]), 0])), int(round(pts2[int(idxs[k_best]), 1])))
+            mid = (0.5 * (p1[0] + p2[0]), 0.5 * (p1[1] + p2[1]))
+            if avoid_center is not None and math.hypot(mid[0] - avoid_center[0], mid[1] - avoid_center[1]) < avoid_radius:
+                continue
+            if min(p1[0], p2[0], p1[1], p2[1]) < 6 or max(p1[0], p2[0]) >= W - 6 or max(p1[1], p2[1]) >= H - 6:
+                continue
 
             m_new = mask.copy()
             draw = np.zeros_like(mask, dtype=np.uint8)
@@ -235,7 +276,7 @@ def inject_bridge(
                     "layer": layer_idx,
                     "p1": list(p1),
                     "p2": list(p2),
-                    "center": [round(0.5 * (p1[0] + p2[0]), 1), round(0.5 * (p1[1] + p2[1]), 1)],
+                    "center": [round(mid[0], 1), round(mid[1], 1)],
                     "length_px": round(d, 2),
                     "delta_components": int(n_after - n_before),
                 }
@@ -516,10 +557,11 @@ def main():
 
             t_img, t_mask = img.copy(), conn.copy()
             if split in ("val", "test"):
-                t_img, t_mask, ev_cut = inject_cut(t_img, t_mask, l_idx, rng)
+                t_img, t_mask, ev_cut = inject_cut(t_img, t_mask, l_idx, rng, full6=full6)
                 if ev_cut:
                     tampers.append(ev_cut)
-                t_img, t_mask, ev_br = inject_bridge(t_img, t_mask, l_idx, rng)
+                avoid = tuple(ev_cut["center"]) if ev_cut else None
+                t_img, t_mask, ev_br = inject_bridge(t_img, t_mask, l_idx, rng, full6=full6, avoid_center=avoid)
                 if ev_br:
                     tampers.append(ev_br)
 

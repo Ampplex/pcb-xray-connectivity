@@ -17,6 +17,17 @@ from scipy import ndimage
 from skimage.morphology import skeletonize
 
 
+def apply_morph_repair(obs_raw: np.ndarray, morph_k: np.ndarray) -> np.ndarray:
+    """Close small foreground gaps while preserving multi-class IDs (1=trace, 2=pad, 3=via)."""
+    closed = cv2.morphologyEx((obs_raw > 0).astype(np.uint8) * 255, cv2.MORPH_CLOSE, morph_k)
+    max_val = int(obs_raw.max()) if obs_raw.size else 0
+    if max_val <= 10 and np.any((obs_raw == 2) | (obs_raw == 3)):
+        out = obs_raw.copy()
+        out[(closed > 0) & (obs_raw == 0)] = 1  # fill closed gaps as trace
+        return out
+    return closed
+
+
 # =====================================================================
 # 1. Mask Helpers & Speck Filtering
 # =====================================================================
@@ -210,7 +221,7 @@ def detect_layer_tampers(
     if obs_struct is None:
         if repair:
             k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-            obs_proc = cv2.morphologyEx((obs_raw > 0).astype(np.uint8) * 255, cv2.MORPH_CLOSE, k)
+            obs_proc = apply_morph_repair(obs_raw, k)
         else:
             obs_proc = obs_raw
         obs = extract_layer_graph(obs_proc, layer_name, min_speck_px=min_speck_px)
@@ -402,7 +413,7 @@ def calibrate_on_val(
             ref_raw = cv2.imread(str(root_p / b["layers"][ck]["mask"]), cv2.IMREAD_GRAYSCALE)
             obs_raw = get_pred_mask(root_p, b["layers"][ck], pred_mode, pred_dir)
             obs_proc = (
-                cv2.morphologyEx((obs_raw > 0).astype(np.uint8) * 255, cv2.MORPH_CLOSE, morph_k)
+                apply_morph_repair(obs_raw, morph_k)
                 if morph_k is not None
                 else obs_raw
             )

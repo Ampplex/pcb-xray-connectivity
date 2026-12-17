@@ -181,7 +181,8 @@ def train(
                 loss = loss + (alpha * ramp) * cl_dice_loss(p, y, iters=skel_iters)
         else:
             probs = torch.softmax(logit, dim=1)
-            loss = F.cross_entropy(logit, y) + multiclass_dice_loss(probs, y)
+            ce_w = torch.tensor([0.5, 2.0, 3.0, 1.5], device=logit.device, dtype=logit.dtype) if num_classes == 4 else None
+            loss = F.cross_entropy(logit, y, weight=ce_w) + multiclass_dice_loss(probs, y)
             if use_cldice and step >= warm_end:
                 ramp = min(1.0, (step - warm_end + 1) / max(1, steps // 4))
                 if cldice_target == "trace":

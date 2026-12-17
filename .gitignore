@@ -14,5 +14,7 @@ connectsam_results.json
 /sanity_*.json
 /colab_artifacts/
 /colab_artifacts_v2_1/
+/colab_artifacts_segpcbx_v2_1/
+/preds_segpcbx_final/
 *.pkl
 .DS_Store

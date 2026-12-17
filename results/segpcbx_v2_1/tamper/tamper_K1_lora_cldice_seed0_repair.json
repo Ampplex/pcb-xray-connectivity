@@ -1,0 +1,50 @@
+{
+  "config": {
+    "root": "data_segpcbx",
+    "split": "test",
+    "pred_mode": "dir",
+    "pred_dir": "/content/drive/MyDrive/SegPCBX/final_v2_1/preds_segpcbx_final/K1_lora_cldice_seed0",
+    "repair": true,
+    "spatial_tol": 25.0,
+    "out": "tamper_final/tamper_K1_lora_cldice_seed0_repair.json"
+  },
+  "calibration": {
+    "match_radius": 10.0,
+    "min_edge_len": 16.0,
+    "val_fp_per_board": 4.3333
+  },
+  "graph_stats": {
+    "avg_nodes": 230.66666666666666,
+    "avg_edges": 212.33333333333334,
+    "avg_pad_via_anchors": 63.666666666666664
+  },
+  "clean_fa_boards": 3,
+  "clean_boards_total": 3,
+  "clean_fa_rate": 1.0,
+  "metrics": {
+    "bridge": {
+      "TP": 9,
+      "FP": 21,
+      "FN": 3,
+      "P": 0.3,
+      "R": 0.75,
+      "F1": 0.4285714285714285
+    },
+    "cut": {
+      "TP": 2,
+      "FP": 8,
+      "FN": 4,
+      "P": 0.2,
+      "R": 0.3333333333333333,
+      "F1": 0.25
+    },
+    "overall": {
+      "TP": 11,
+      "FP": 29,
+      "FN": 7,
+      "P": 0.275,
+      "R": 0.6111111111111112,
+      "F1": 0.3793103448275862
+    }
+  }
+}
