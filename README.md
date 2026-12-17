@@ -103,21 +103,23 @@ Evaluated on `12` simulated bridges and `6` simulated cuts across the `3` held-o
 ![SegPCBX RQ3 Tamper Detection and Topology Metrics](figures_segpcbx/fig4_rq3_tamper_and_topology.png)
 ![Failure Mode 3: Single-Image Cut-Blindness vs. Bridge Visibility](figures_segpcbx/overlay3_tamper_cut_vs_bridge.png)
 
+> *Diagnostic note on `overlay3`:* The semi-synthetic defect injector in `prepare_segpcbx.py` uses simple dark-spot cuts and speckled bridge edits rather than physically accurate copper-attenuation rendering (and per-subplot auto-contrast shifts column 2 brightness relative to column 1). Because the circular dark cut visually resembles a via drill hole, single-image SAM 3 + LoRA predicts a green `via` blob across the gap, keeping the net electrically connected.
+
 ### 3.4 Key Takeaways on SegPCBX (`pcb9`)
 - **SAM 3 + LoRA outperforms baselines on real CT scans:** Tuning only `0.24%` of vision-encoder parameters reaches `0.911 ± 0.013` FG IoU (`1.8%` `cp_leak`) at `K=10`, whereas Otsu (`0.163` IoU, `100.0%` `cp_leak`), 300-step 4-class U-Net (`0.425` IoU), and zero-shot Prompt-only SAM 3 (`0.572` IoU, `13.3%` `cp_leak`) struggle with copper pours and CT texture.
 - **Tiled inference improves precision and stability:** At `K=5`, `tile=288` raises FG IoU by `+0.038` (`0.849 → 0.887`), halves seed variance (`±0.021 → ±0.011`), and halves false merges (`4.7% → 2.3%`) relative to full-frame (`tile=0`).
 - **Negative finding on `soft-clDice`:** Across `K=1, 5, 10` (both `tile=288` and `tile=0`), adding `soft-clDice` gave no consistent improvement over balanced cross-entropy plain LoRA on `pcb9`.
-- **RQ3 cut-blindness & clean-board FA:** While oracle GT graph diffs score `1.000` F1 (`0/3` clean FA), single-image segmentation often predicts foreground/via continuity across small simulated cuts (`1/6–2/6` cut recall, bridging the gap as a green `via` blob in `overlay3`) and diffing predicted masks directly against human GT triggers `3/3` clean-region false alarms; class-preserving `--repair` preserves pad/via anchors (`57.0–101.7`) without lifting tamper F1.
+- **RQ3 cut-blindness, defect synthesis fidelity & clean-board FA:** While oracle GT graph diffs score `1.000` F1 (`0/3` clean FA), single-image segmentation often predicts foreground/via continuity across small simulated cuts (`1/6–2/6` cut recall). Because the semi-synthetic defect injector uses simple dark-spot and speckled edits rather than physically accurate copper-attenuation rendering, the circular dark cut in `overlay3` mimics a via drill hole—causing SAM 3 to bridge the gap as a green `via` blob—and sets up physics-informed defect synthesis as clear future work. Diffing predicted masks directly against human GT also triggers `3/3` clean-region false alarms, and class-preserving `--repair` preserves pad/via anchors (`57.0–101.7`) without lifting tamper F1.
 
 ---
 
 ## 4. Reproducing the SegPCBX Workflow (Google Colab GPU)
 
 ```bash
-git clone https://github.com/Ampplex/pcb-xray-connectivity.git
+git clone [https://github.com/Ampplex/pcb-xray-connectivity.git](https://github.com/Ampplex/pcb-xray-connectivity.git)
 cd pcb-xray-connectivity
 pip install -q -U transformers accelerate huggingface_hub networkx scikit-image scipy opencv-python-headless
-# Accept Meta terms on https://huggingface.co/facebook/sam3 and authenticate:
+# Accept Meta terms on [https://huggingface.co/facebook/sam3](https://huggingface.co/facebook/sam3) and authenticate:
 python3 -c "from huggingface_hub import login; login()"
 
 # 1. Inspect & convert PhysicalDB SegPCBX into 4-class intra-board 4x4 grid splits
@@ -147,9 +149,14 @@ python3 generate_benchmarks.py --data_root data_segpcbx --results_dir results/se
 - [`generate_benchmarks.py`](generate_benchmarks.py) — SegPCBX benchmark table, chart, and failure-overlay generator.
 - Companion synthetic generator & cross-board study: [`synth_pcb.py`](synth_pcb.py), [`test_synth_pcb.py`](test_synth_pcb.py), and [`BENCHMARK_SYNTHETIC.md`](BENCHMARK_SYNTHETIC.md).
 
-## 5. Risks & Limitations (For Writeup)
+## 5. Risks, Limitations & Future Work (For Writeup)
 
 - **Limited real-board coverage (`pcb9` intra-board scope):** Public SegPCBX annotations covered one deduplicated 4-layer PCB (`pcb9`), so splits measure intra-board regional generalization (`10 train / 3 val / 3 test`) rather than cross-board transfer across distinct PCB designs (cross-board results across 100 synthetic PCBs are in [`BENCHMARK_SYNTHETIC.md`](BENCHMARK_SYNTHETIC.md)).
 - **Weak connectivity ground truth & class imbalance:** Net connectivity ground truth is derived from human COCO annotation masks, so label noise propagates into net metrics; pads represent `~1.4%` of pixels and remain the primary per-class bottleneck (`0.499` Pad IoU vs. `0.923` Via IoU at `K=10`).
-- **Semi-synthetic tampers & cut-blindness:** SegPCBX tampers (`12` bridges + `6` cuts) are image-space edits (`add via` and `remove pad` tampers remain future work), so RQ3 demonstrates feasibility under simulated edits rather than physically manufactured Trojans; single-image segmentation misses most small cuts (`1/6–2/6` cut recall, predicting foreground/via bridges across gaps in `overlay3`) and triggers `3/3` clean-region false alarms when diffed directly against human GT.
+- **Semi-synthetic tampers & cut-blindness:** SegPCBX tampers (`12` bridges + `6` cuts) are image-space edits using simple dark-spot and speckled masks rather than physically accurate copper-attenuation CT rendering (`add via` and `remove pad` tampers remain future work), so RQ3 demonstrates pipeline feasibility under simulated edits rather than physically manufactured Trojans. Because circular dark cuts resemble via drill holes, single-image segmentation misses most small cuts (`1/6–2/6` cut recall, bridging gaps as green `via` blobs in `overlay3`) and triggers `3/3` clean-region false alarms when diffed directly against human GT.
 - **Few-shot scope & novelty positioning:** All segmentation runs report `3` random seeds per shot count (`K=1, 5, 10`), and RQ3 tamper checks use `seed=0` predicted masks; parameter-efficient SAM adaptation builds on existing PCB X-ray SAM work, focusing novelty specifically on circuit-connectivity metrics and downstream multi-layer graph tamper verification.
+
+### Future Work (Planned `v3` Directions)
+- **Physics-informed defect synthesis & multi-board evaluation:** Replace dark-spot/speckled edits with copper-attenuation-matched bridges and realistic open-circuit cuts, and evaluate cross-board generalization beyond `pcb9`.
+- **Multi-scale decoder & rare-class calibration:** Fuse coarse-to-fine SAM 3 FPN stages with pad-balanced crop sampling and per-class validation calibration to address the rare-pad bottleneck (`0.499` IoU).
+- **Reference-conditioned tamper detection:** Transition RQ3 from single-image GT diffing to paired reference inspection (`pred_clean` vs. `pred_suspect` and Siamese feature differencing) with cross-layer via consistency checks to resolve cut-blindness and clean-board false alarms.
