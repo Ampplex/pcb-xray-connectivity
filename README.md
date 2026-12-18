@@ -2,6 +2,8 @@
 
 **ConnectSAM** segments printed circuit board (PCB) **traces, vias, and pads** from 2D reconstructed X-ray CT layers using frozen **SAM 3 (`facebook/sam3`)** with only **1 to 10 labeled examples**. Rather than optimizing pixel overlap alone, ConnectSAM pairs lightweight **attention LoRA adapters** (`0.24%` trainable parameters), **Hann-blended tiled inference**, and a differentiable topology-aware **`soft-clDice`** loss so extracted circuits remain **electrically connected**—then builds a **multi-layer NetworkX connectivity graph** across vias to verify net integrity and detect simulated hardware tampering.
 
+> **Live Interactive Benchmark:** Explore held-out SegPCBX CT slices, interactive few-shot curves, tiling/pad breakdowns, and RQ3 graph tamper checks at **[connectsam.vercel.app](https://connectsam.vercel.app)** (`site/`).
+>
 > **Companion synthetic benchmark:** Cross-board ablations across 100 procedurally routed 2-layer PCBs (`data_v2`, showing exact `1.000` F1 tamper detection and `0/3,690` broken nets) live separately in [`BENCHMARK_SYNTHETIC.md`](BENCHMARK_SYNTHETIC.md).
 
 ---
@@ -147,7 +149,7 @@ python3 generate_benchmarks.py --data_root data_segpcbx --results_dir results/se
 - [`eval_protocol.py`](eval_protocol.py) — Cluster-bootstrap CIs, net connectivity counts (`broken_rate`, `merged_rate`), `cp_leak`, and per-class IoU.
 - [`graph_tamper_pipeline.py`](graph_tamper_pipeline.py) — Multi-layer NetworkX circuit graph builder, clean-board calibration, tamper detector, and `--repair` ablation.
 - [`generate_benchmarks.py`](generate_benchmarks.py) — SegPCBX benchmark table, chart, and failure-overlay generator.
-- [`site/`](site/) — Interactive static showcase web app (`index.html`, vector SVG charts, and `pcb9` quadrant inspector; deployable directly via Vercel with Root Directory `site`).
+- [`site/`](site/) — Interactive static benchmark & CT slice explorer (`index.html`, vector SVG charts, `pcb9` quadrant viewer), live at **[connectsam.vercel.app](https://connectsam.vercel.app)**.
 - Companion synthetic generator & cross-board study: [`synth_pcb.py`](synth_pcb.py), [`test_synth_pcb.py`](test_synth_pcb.py), and [`BENCHMARK_SYNTHETIC.md`](BENCHMARK_SYNTHETIC.md).
 
 ## 5. Risks, Limitations & Future Work
