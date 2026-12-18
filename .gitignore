@@ -16,5 +16,8 @@ connectsam_results.json
 /colab_artifacts_v2_1/
 /colab_artifacts_segpcbx_v2_1/
 /preds_segpcbx_final/
+.pkl
 *.pkl
 .DS_Store
+.vercel
+**/.vercel/

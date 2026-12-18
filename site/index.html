@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ConnectSAM: Circuit-Aware Few-Shot PCB X-Ray Segmentation &amp; Tamper Check</title>
+<meta name="description" content="ConnectSAM v2.1 interactive benchmark: parameter-efficient SAM 3 LoRA adaptation for preserving PCB trace connectivity, separating copper pours, and checking multi-layer circuit graphs.">
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<a class="skip" href="#inspector">Jump to CT tile inspector</a>
+
+<header class="masthead">
+  <p class="eyebrow">ConnectSAM v2.1 · Hardware Assurance &amp; Circuit Topology Study</p>
+  <h1>ConnectSAM: Circuit-Aware Few-Shot PCB X-Ray Segmentation</h1>
+  <p class="lead-sub">Recovering unbroken traces, solder pads, and cross-layer vias from 1–10 CT examples—and testing whether extracted multi-layer graphs flag trace cuts and bridges.</p>
+  <p class="byline">Ankesh Kumar · PhysicalDB SegPCBX (<code>pcb9</code>) &amp; 100-Board Synthetic Study</p>
+  <nav class="links" aria-label="External project links">
+    <a href="https://github.com/Ampplex/pcb-xray-connectivity">GitHub Repository</a>
+    <a href="https://github.com/Ampplex/pcb-xray-connectivity/blob/main/BENCHMARK_SUMMARY_SEGPCBX.md">SegPCBX Benchmark Notes</a>
+    <a href="https://github.com/Ampplex/pcb-xray-connectivity/blob/main/BENCHMARK_SYNTHETIC.md">Synthetic Cross-Board Study</a>
+    <a href="https://physicaldb.ece.ufl.edu/index.php/segpcbx-dataset/">PhysicalDB SegPCBX Dataset</a>
+  </nav>
+  <nav class="jump-nav" aria-label="Page sections">
+    <a href="#overview">Overview</a>
+    <a href="#inspector">CT Tile Inspector</a>
+    <a href="#diagnostics">K=10 Overlays</a>
+    <a href="#scaling">Shot Scaling</a>
+    <a href="#tiling-pads">Tiling &amp; Pad Gap</a>
+    <a href="#tamper">RQ3 Graph Tamper</a>
+    <a href="#synthetic">100-Board Check</a>
+    <a href="#roadmap">Boundaries &amp; Next Steps</a>
+  </nav>
+</header>
+
+<main>
+<section id="overview" aria-labelledby="overview-title">
+  <h2 id="overview-title">Overview: Why Pixel Overlap Misses Circuit Continuity</h2>
+  <p>Reverse engineering printed circuit boards from 2D reconstructed X-ray CT slices hinges on restoring unbroken electrical paths rather than pleasing pixel masks alone. Standard segmentation metrics treat a <strong>1-pixel discontinuity</strong> across a trace as negligible even though it opens an entire net, while solid ground pours cause classical brightness thresholding (<strong>Otsu</strong>) to flood <code>100%</code> of copper planes and short distinct conductors together.</p>
+  <p>ConnectSAM keeps Meta's <strong>SAM 3 (<code>facebook/sam3</code>)</strong> vision encoder frozen and adapts only <strong><code>0.24%</code> attention LoRA parameters</strong> (<code>1.11M / 455.14M</code>) paired with a local CNN skip branch and <strong><code>288×288</code> Hann-blended tiled inference</strong>. Across three random training-shot seeds on real PhysicalDB <strong>SegPCBX (<code>pcb9</code>)</strong>, <code>K=10</code> adaptation reaches <strong><code>0.911 ± 0.013</code> Foreground IoU</strong>, suppresses copper-plane bleed down to <code>1.8%</code>, and limits broken and merged nets to <code>2.6%</code> and <code>2.3%</code>—while candidly surfacing two stubborn real-CT failure modes around rectangular pads (<code>0.499</code> IoU) and small trace cuts (<code>1/6–2/6</code> recall).</p>
+
+  <div class="rq-grid" aria-label="Core research questions">
+    <div class="rq-card">
+      <span class="rq-tag">RQ1 · Overlap vs. Nets</span>
+      <p>How often do high-IoU masks still sever nets, merge neighbors, or leak into solid copper pours?</p>
+    </div>
+    <div class="rq-card">
+      <span class="rq-tag">RQ2 · Few-Shot Adaptation</span>
+      <p>How much do attention LoRA adapters, Hann-blended tiling, and <code>soft-clDice</code> help across 1–10 shots?</p>
+    </div>
+    <div class="rq-card">
+      <span class="rq-tag">RQ3 · Graph Verification</span>
+      <p>Can multi-layer NetworkX circuit graphs extracted from predicted masks detect simulated cuts and bridges?</p>
+    </div>
+  </div>
+
+  <div class="stat-strip" aria-label="Headline benchmark figures">
+    <div class="stat-card">
+      <span class="stat-num">0.911 <small>± 0.013</small></span>
+      <span class="stat-lbl">SegPCBX K=10 FG IoU (vs. 0.425 4-class U-Net, 0.163 Otsu)</span>
+    </div>
+    <div class="stat-card">
+      <span class="stat-num">1.8%</span>
+      <span class="stat-lbl">Copper-plane false positive bleed (down from 100.0% Otsu &amp; 13.3% Prompt SAM 3)</span>
+    </div>
+    <div class="stat-card">
+      <span class="stat-num">2.6% / 2.3%</span>
+      <span class="stat-lbl">Broken and falsely merged net rates across 142 test nets</span>
+    </div>
+    <div class="stat-card">
+      <span class="stat-num">1.000 / 0.683</span>
+      <span class="stat-lbl">RQ3 Tamper F1 on GT Oracle vs. K=5 predicted masks (cut recall 1/6–2/6)</span>
+    </div>
+  </div>
+
+  <p class="scope-callout"><strong>Dataset &amp; Evaluation Context:</strong> Public SegPCBX annotations cover one deduplicated 4-layer PCB (<code>pcb9</code>), partitioned into a contiguous <code>4×4</code> regional grid (<code>10 train / 3 val / 3 test</code> tiles; <code>12</code> held-out test layers; <code>142</code> nets) with semi-synthetic cuts and bridges. True cross-board generalization is tested separately across <code>100</code> synthetic 2-layer PCBs in Section 6.</p>
+</section>
+
+<section id="inspector" aria-labelledby="inspector-title">
+  <h2 id="inspector-title">1. Interactive PCB Quadrant Inspector (SegPCBX Test Regions)</h2>
+  <p>Inspect real held-out CT slices from regions <code>c20</code>, <code>c30</code>, and <code>c31</code> of <code>pcb9</code>. Compare intact scans against tampered pairs at locked <code>[0, 255]</code> grayscale scaling—revealing why copper planes defeat brightness thresholding and where sparse rectangular pads or narrow edits appear.</p>
+
+  <form class="controls" id="explorer-controls" aria-describedby="explorer-help">
+    <p id="explorer-help" class="visually-hidden">Selecting a PCB region or scan condition refreshes the four synchronized CT panels, zoom ROIs, and baseline metrics below.</p>
+    <label for="scene-select">PCB Quadrant &amp; Layer
+      <select id="scene-select" name="scene">
+        <option value="c20_L1">pcb9_c20 · Layer 1 (Traces, Cut &amp; Bridge)</option>
+        <option value="c30_L3">pcb9_c30 · Layer 3 (Pads, Cut &amp; Bridge)</option>
+        <option value="c31_L3">pcb9_c31 · Layer 3 (Dense Routing, Cut &amp; Bridge)</option>
+        <option value="c20_L3">pcb9_c20 · Layer 3 (Pad Bottleneck Tile)</option>
+        <option value="c20_L2">pcb9_c20 · Layer 2 (Copper Pour &amp; Hollow Vias)</option>
+      </select>
+    </label>
+    <fieldset class="variants">
+      <legend>Scan State</legend>
+      <div class="variant-list" id="variant-list">
+        <label><input type="radio" name="variant" value="clean" checked> Intact Reference</label>
+        <label><input type="radio" name="variant" value="tampered"> Tampered Scan <span class="tag">cut + bridge</span></label>
+      </div>
+    </fieldset>
+  </form>
+
+  <div class="class-key" aria-label="Mask legend">
+    <span><span class="swatch swatch-sq swatch-sam" aria-hidden="true"></span>Trace (1)</span>
+    <span><span class="swatch swatch-sq swatch-pad" aria-hidden="true"></span>Pad (2)</span>
+    <span><span class="swatch swatch-sq swatch-cldice" aria-hidden="true"></span>Via (3)</span>
+    <span><span class="swatch swatch-sq swatch-plane" aria-hidden="true"></span>Copper plane (excluded 6th class)</span>
+    <span><span class="swatch swatch-sq swatch-otsu" aria-hidden="true"></span>Otsu brightness flood</span>
+  </div>
+
+  <div class="panels" id="explorer-panels">
+    <figure class="panel">
+      <img id="img-xray" src="img/c20_L1-clean-xray.png" width="360" height="343" fetchpriority="high" alt="Normalized CT scan for pcb9_c20 Layer 1 intact reference">
+      <div class="roi-row"><img id="zoom-xray" src="img/c20_L1-clean-xray-zoom.png" width="112" height="112" alt="ROI crop of CT scan"><span>ROI Close-Up</span></div>
+      <figcaption><b>Normalized CT Scan.</b> Raw grayscale slice rendered at fixed <code>[0, 255]</code> contrast.</figcaption>
+    </figure>
+    <figure class="panel">
+      <img id="img-planes" src="img/c20_L1-clean-planes.png" width="360" height="343" fetchpriority="high" alt="6-class reference showing copper pours next to conductors">
+      <div class="roi-row"><img id="zoom-planes" src="img/c20_L1-clean-planes-zoom.png" width="112" height="112" alt="ROI crop of 6-class reference"><span>ROI Close-Up</span></div>
+      <figcaption><b>Full Board Classes (6-Class).</b> Slate copper pours surround traces, pads, and vias.</figcaption>
+    </figure>
+    <figure class="panel">
+      <img id="img-gt" src="img/c20_L1-clean-gt.png" width="360" height="343" alt="4-class isolated conductor ground truth">
+      <div class="roi-row"><img id="zoom-gt" src="img/c20_L1-clean-gt-zoom.png" width="112" height="112" alt="ROI crop of 4-class conductor target"><span>ROI Close-Up</span></div>
+      <figcaption><b>Isolated Conductor Target.</b> 4-class training target with copper pours removed.</figcaption>
+    </figure>
+    <figure class="panel">
+      <img id="img-otsu" src="img/c20_L1-clean-otsu.png" width="360" height="343" alt="Global Otsu thresholding flooding bright copper pour">
+      <div class="roi-row"><img id="zoom-otsu" src="img/c20_L1-clean-otsu-zoom.png" width="112" height="112" alt="ROI crop of Otsu flood"><span>ROI Close-Up</span></div>
+      <figcaption><b>Global Otsu Baseline.</b> Intensity thresholding floods ground pours and shorts wires.</figcaption>
+    </figure>
+  </div>
+
+  <div class="verdict" aria-live="polite">
+    <p class="truth-line" id="truth-line">Loading slice counts and Otsu vs. ConnectSAM benchmark rows.</p>
+    <table>
+      <caption class="visually-hidden">Per-tile Otsu score alongside held-out SegPCBX test-split benchmarks</caption>
+      <thead>
+        <tr><th scope="col">Method &amp; Evaluation Scope</th><th scope="col">FG IoU</th><th scope="col">Pour Bleed</th><th scope="col">Connectivity / Class Outcome</th></tr>
+      </thead>
+      <tbody id="scene-decisions">
+        <tr><th scope="row"><span class="swatch swatch-otsu" aria-hidden="true"></span>Otsu Threshold (this tile)</th><td class="num">0.119</td><td class="num">100.0%</td><td class="call-wrong">Fails (100% pour flood)</td></tr>
+        <tr><th scope="row"><span class="swatch swatch-sam" aria-hidden="true"></span>SAM 3 + LoRA K=10 (pcb9 test)</th><td class="num">0.911</td><td class="num">1.8%</td><td class="call-right">Passes (2.6% broken / 2.3% merged)</td></tr>
+        <tr><th scope="row"><span class="swatch swatch-unet" aria-hidden="true"></span>U-Net 4-class K=10 (pcb9 test)</th><td class="num">0.425</td><td class="num">7.3%</td><td class="call-wrong">Traces collapse (0.046 Trace / 0.127 Pad)</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p class="caption">Full predicted tensor arrays for <code>SAM 3 K=10</code> reside on Colab Drive; exact visual prediction overlays rendered on <code>pcb9_c20</code> appear directly in Section 2 below.</p>
+</section>
+
+<section id="diagnostics" aria-labelledby="diag-title">
+  <h2 id="diag-title">2. Qualitative K=10 SAM 3 Prediction Diagnostics</h2>
+  <p>These three saved prediction overlays from the <code>K=10</code> tiled Colab run (<code>pcb9_c20</code>) show what SAM 3 learns well from just ten training quadrants—and where single-image segmentation still slips.</p>
+
+  <div class="tablist" role="tablist" aria-label="Diagnostic case selector" id="diag-tablist">
+    <button type="button" role="tab" id="tab-cp" aria-selected="true" tabindex="0" data-panel="panel-cp">1. Copper-Plane Isolation (0.947 vs. 0.07)</button>
+    <button type="button" role="tab" id="tab-pad" aria-selected="false" tabindex="-1" data-panel="panel-pad">2. Sparse Pad Boundary Squeeze</button>
+    <button type="button" role="tab" id="tab-cut" aria-selected="false" tabindex="-1" data-panel="panel-cut">3. Cut Gap-Filling vs. Bridge Capture</button>
+  </div>
+
+  <div role="tabpanel" id="panel-cp" aria-labelledby="tab-cp">
+    <div class="panel-card">
+      <img src="img/diag-copper-plane.png" width="3057" height="892" loading="lazy" alt="pcb9_c20 Layer 2 comparison showing Otsu flooding a large bright copper plane (0.07 IoU) while SAM 3 LoRA K=10 isolates the four vias (0.947 IoU)">
+      <p><b>Copper-Plane Rejection (<code>pcb9_c20 L2</code>):</b> Brightness thresholding collapses on large copper pours (<code>0.07</code> IoU, <code>100%</code> bleed). Adapting SAM 3 via low-rank attention updates cleanly suppresses the pour while extracting all four hollow-ring vias (<code>0.947</code> tile IoU).</p>
+    </div>
+  </div>
+
+  <div role="tabpanel" id="panel-pad" aria-labelledby="tab-pad" hidden>
+    <div class="panel-card">
+      <img src="img/diag-pad-bottleneck.png" width="3032" height="892" loading="lazy" alt="pcb9_c20 Layer 3 pad crop showing inner pad prediction with perimeter pixels shifted to via or background (0.59 tile Pad IoU)">
+      <p><b>Why Rectangular Pads Stall (<code>pcb9_c20 L3</code>):</b> Across training masks, pads represent only <code>1.47%</code> of pixels (vs. <code>6.10%</code> vias and <code>4.76%</code> traces). Paired with unstratified foreground sampling and a <code>5×5</code> local CNN skip kernel, the decoder predicts inner pad cores reliably while bleeding pad perimeters into via or background classes (<code>0.59</code> on this region; <code>0.499</code> test Pad IoU).</p>
+    </div>
+  </div>
+
+  <div role="tabpanel" id="panel-cut" aria-labelledby="tab-cut" hidden>
+    <div class="panel-card">
+      <img src="img/diag-cut-vs-bridge.png" width="3027" height="1610" loading="lazy" alt="Top row shows SAM 3 filling a simulated circular trace cut with a via prediction; bottom row shows a simulated bridge across vias cleanly segmented">
+      <p><b>Gap-Filling on Cuts vs. Bridge Sensitivity:</b> On small trace cuts (top), single-image segmentation frequently bridges opposing trace ends with a green <code>via</code> prediction (<code>100% Cut Filled</code>), hiding the break from single-frame graph diffs. Conversely, added bridging conductors (bottom) are captured cleanly (<code>0.667–1.000</code> bridge recall).</p>
+      <p class="note"><b>Synthesis Note:</b> Column 2 in this legacy figure normalized each subplot independently (making the tampered slice look lighter grey than Column 1), and the defect injector uses Gaussian dark spots/speckled strips rather than physics-simulated X-ray copper attenuation—which also explains why the circular dark cut mimics a hollow via interior.</p>
+    </div>
+  </div>
+</section>
+
+<section id="scaling" aria-labelledby="scaling-title">
+  <h2 id="scaling-title">3. Few-Shot Learning Curves Across 1, 5, and 10 Shots</h2>
+  <p>Scrub the shot slider across <code>1</code>, <code>5</code>, and <code>10</code> training quadrants or swap metrics to track how parameter-efficient SAM 3 LoRA scales relative to U-Net, zero-training Prompt-only SAM 3, and Otsu thresholding.</p>
+
+  <div class="controls">
+    <label for="curve-metric">Evaluation Metric
+      <select id="curve-metric">
+        <option value="fg_iou">Foreground IoU (higher is better)</option>
+        <option value="conn_err">Broken + Merged Net Rate % (lower is better)</option>
+        <option value="cp_leak">Copper-Plane Bleed % (lower is better)</option>
+        <option value="macro_iou">4-Class Macro IoU: Trace / Pad / Via (higher is better)</option>
+      </select>
+    </label>
+    <label class="slider" for="shot-slider">Training Quadrants: <output id="shot-out" for="shot-slider">K = 10</output>
+      <input type="range" id="shot-slider" min="0" max="2" step="1" value="2" aria-valuetext="K = 10 shots">
+    </label>
+  </div>
+
+  <figure class="chart">
+    <div id="scaling-chart" class="chart-box" role="img" aria-label="Few-shot scaling curves across K=1, 5, and 10 shots on SegPCBX"><noscript><p class="note">Interactive vector charts require JavaScript. Complete numerical data appears in Table 1 below.</p></noscript></div>
+    <figcaption id="scaling-readout">Across 12 held-out test layers at K = 10 shots: SAM 3 + LoRA plain achieves 0.911 FG IoU with 2.6% broken nets and 1.8% copper-plane bleed.</figcaption>
+  </figure>
+  <p class="caption">All plotted points average <code>3</code> random training-shot seeds over the same <code>12</code> held-out test layers (<code>142</code> nets). Plain LoRA and <code>+clDice</code> track nearly identically on real <code>pcb9</code>, showing no systematic topology-loss gain over balanced cross-entropy here.</p>
+</section>
+
+<section id="tiling-pads" aria-labelledby="tiling-title">
+  <h2 id="tiling-title">4. Why 288×288 Tiling Helps, and Where Classes Split</h2>
+  <p>Keeping test window scale aligned with training crops (<code>tile=288</code> Hann-weighted tiling) stops fine traces from washing out inside whole-frame downsampling (<code>tile=0</code>). Disaggregating the <code>K=10</code> run into individual classes reveals nearly ceiling accuracy on vias (<code>0.923</code>) alongside the sharp pad gap (<code>0.499</code>).</p>
+
+  <div class="chart-split">
+    <figure class="chart">
+      <div id="tiling-chart" class="chart-box" role="img" aria-label="Dumbbell plot comparing K=5 full-frame inference vs 288x288 tiled inference"></div>
+      <figcaption><b>K=5 Tiling Ablation:</b> <code>tile=288</code> improves FG IoU (<code>0.849 → 0.887</code>), halves seed standard deviation, and cuts merged components in half (<code>4.7% → 2.3%</code>).</figcaption>
+    </figure>
+    <figure class="chart">
+      <div id="class-chart" class="chart-box" role="img" aria-label="K=10 per-class IoU bar comparison across Via, Trace, Macro Avg, and Pad"></div>
+      <figcaption><b>K=10 Class Disparity:</b> <code>SAM 3 + LoRA</code> resolves vias (<code>0.923</code>) and traces (<code>0.749</code>) where 4-class U-Net fails (<code>0.231</code> / <code>0.046</code>), leaving sparse pads (<code>0.499</code>) as the primary bottleneck.</figcaption>
+    </figure>
+  </div>
+
+  <details class="table-view" open>
+    <summary>Table 1. Full SegPCBX (pcb9) segmentation &amp; connectivity benchmark (all 17 runs)</summary>
+    <div class="table-scroll">
+      <table class="results">
+        <caption class="visually-hidden">Complete SegPCBX benchmark across Otsu, U-Net 4-class, Prompt-only SAM 3, and SAM 3 + LoRA</caption>
+        <thead>
+          <tr>
+            <th scope="col">Shots</th>
+            <th scope="col">Method</th>
+            <th scope="col">FG IoU</th>
+            <th scope="col">Broken %</th>
+            <th scope="col">Merged %</th>
+            <th scope="col">cp_leak %</th>
+            <th scope="col">Trace IoU</th>
+            <th scope="col">Pad IoU</th>
+            <th scope="col">Via IoU</th>
+            <th scope="col">Macro IoU</th>
+          </tr>
+        </thead>
+        <tbody id="seg-table-body">
+          <tr><td>K=0</td><th scope="row">Otsu Threshold (binary)</th><td>0.163</td><td>0.0%</td><td>100.0%</td><td>100.0%</td><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+          <tr class="highlight-row"><td>K=10</td><th scope="row">SAM 3 + LoRA (plain, tile=288)</th><td>0.911 ± 0.013</td><td>2.6% ± 0.9%</td><td>2.3% ± 0.3%</td><td>1.8% ± 0.6%</td><td>0.749</td><td>0.499</td><td>0.923</td><td>0.724</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </details>
+</section>
+
+<section id="tamper" aria-labelledby="tamper-title">
+  <h2 id="tamper-title">5. Downstream Multi-Layer Graph Tamper Verification (RQ3)</h2>
+  <p>After mask extraction, NetworkX builds a multi-layer connectivity graph anchored on pad/via centroids (<code>47.3–101.7</code> anchors per board) and trace junctions, calibrated on clean validation slices. With ground-truth oracle masks, graph diffing cleanly recovers all <code>12</code> bridges and <code>6</code> cuts (<strong><code>1.000</code> Overall F1</strong>, <code>0/3</code> clean alarms). Using single-frame predicted masks catches <code>75%–100%</code> of bridges (<code>0.800</code> Bridge F1 at <code>K=5 plain</code>), whereas gap-filled cuts (<code>1/6–2/6</code> recall) and GT boundary discrepancies produce <code>3/3</code> clean-board alarms.</p>
+
+  <div class="controls">
+    <label for="show-repair">
+      <span><input type="checkbox" id="show-repair"> Display morphological <code>--repair</code> ablation variants</span>
+    </label>
+  </div>
+
+  <figure class="chart">
+    <div id="tamper-chart" class="chart-box" role="img" aria-label="Dumbbell chart of Bridge F1, Cut F1, and Overall F1 across Oracle and predicted SAM 3 masks"></div>
+    <figcaption>Hover any row for exact <code>TP / FP / FN</code> counts. Class-preserving morphological closing (<code>--repair</code>) keeps anchors intact without fixing cut blindness.</figcaption>
+  </figure>
+
+  <details class="table-view" open>
+    <summary>Table 2. Multi-layer graph tamper detection scores on SegPCBX test split (12 bridges, 6 cuts)</summary>
+    <div class="table-scroll">
+      <table class="results">
+        <caption class="visually-hidden">Tamper verification Precision, Recall, F1, and Clean FA on SegPCBX test boards</caption>
+        <thead>
+          <tr>
+            <th scope="col">Mask Input / Configuration</th>
+            <th scope="col">Clean FA</th>
+            <th scope="col">Anchors</th>
+            <th scope="col">Bridge (P / R / F1)</th>
+            <th scope="col">Cut (P / R / F1)</th>
+            <th scope="col">Overall (P / R / F1)</th>
+          </tr>
+        </thead>
+        <tbody id="tamper-table-body">
+          <tr class="highlight-row"><th scope="row">Oracle (GT Masks)</th><td>0/3</td><td>47.3</td><td>1.000 / 1.000 / 1.000</td><td>1.000 / 1.000 / 1.000</td><td>1.000 / 1.000 / 1.000</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </details>
+</section>
+
+<section id="synthetic" aria-labelledby="synth-title">
+  <h2 id="synth-title">6. Cross-Board Transfer Check on 100 Randomized Synthetic Boards</h2>
+  <p>Because public SegPCBX labels only span one physical board, true cross-board generalization was evaluated separately on <code>100</code> procedurally routed 2-layer boards (<code>60 train / 20 val / 20 test</code>, <code>205</code> mathematically isolated nets, <code>40</code> logged test tampers) rendered with per-board randomized blur (<code>1.0–1.6</code>), noise (<code>0.04–0.20</code>), and cross-layer ghosting (<code>0.15–0.50</code>).</p>
+  <p>Across all <code>18</code> ConnectSAM <code>v2.1</code> runs on clean synthetic ground truth, tiled inference plus validation threshold tuning breaks <strong><code>0 / 3,690</code> traces</strong> (<code>0.959</code> IoU at <code>K=10</code>), whereas Few-Shot U-Net leaves <code>10.54%</code> broken nets despite <code>0.949</code> IoU at <code>K=1</code>. End-to-end graph tamper detection hits <strong><code>1.000</code> Overall F1</strong> (<code>20/20</code> cuts, <code>20/20</code> bridges, <code>0.0%</code> clean FA) with <code>K=10 (+clDice)</code>.</p>
+
+  <figure class="chart">
+    <div id="synth-chart" class="chart-box" role="img" aria-label="Scatter frontier of Pixel IoU vs Broken Net rate on 20 held-out data_v2 synthetic boards"></div>
+    <figcaption>Ideally balanced models sit in the lower-right corner (high IoU, zero broken nets). ConnectSAM v2.1 eliminates every trace break across all shot counts.</figcaption>
+  </figure>
+
+  <figure class="overlay-frame">
+    <img src="img/v2-networkx-overlay.png" width="3568" height="1513" loading="lazy" alt="NetworkX clean versus tampered circuit graph diff on synthetic board_004 L0 using K=10 clDice predictions">
+    <figcaption><b>Synthetic Graph Overlay (<code>board_004 L0</code>, <code>K=10 +clDice</code>):</b> NetworkX isolates both net-split cuts and net-merge bridges with <code>0/20</code> clean false alarms.</figcaption>
+  </figure>
+
+  <details class="table-view">
+    <summary>Table 3. Cross-board synthetic benchmark summary (data_v2 test split: 20 boards, 205 nets)</summary>
+    <div class="table-scroll">
+      <table class="results">
+        <caption class="visually-hidden">Cross-board synthetic segmentation and tamper verification summary on data_v2</caption>
+        <thead>
+          <tr><th scope="col">Method</th><th scope="col">Configuration</th><th scope="col">Mean IoU</th><th scope="col">Broken %</th><th scope="col">Merged %</th><th scope="col">Tamper Overall F1</th></tr>
+        </thead>
+        <tbody id="synth-table-body">
+          <tr><th scope="row">Otsu Thresholding</th><td>K=0</td><td>0.374</td><td>0.0%</td><td>12.2%</td><td>0.014</td></tr>
+          <tr><th scope="row">Prompt-only SAM 3</th><td>K=10 (3 seeds)</td><td>0.279</td><td>7.2%</td><td>13.8%</td><td>—</td></tr>
+          <tr><th scope="row">Few-Shot U-Net (BCE+Dice)</th><td>K=1 / K=10 (5 seeds)</td><td>0.949 / 0.971</td><td>10.5% / 2.0%</td><td>0.0%</td><td>—</td></tr>
+          <tr class="highlight-row"><th scope="row">ConnectSAM v2.1 (plain, tile=288)</th><td>K=10 (3 seeds)</td><td>0.959</td><td>0.0%</td><td>0.0%</td><td>0.947 (0% Clean FA)</td></tr>
+          <tr class="highlight-row"><th scope="row">ConnectSAM v2.1 (+clDice, tile=288)</th><td>K=10 (3 seeds)</td><td>0.952</td><td>0.0%</td><td>0.0%</td><td>1.000 (0% Clean FA)</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </details>
+</section>
+
+<section id="roadmap" aria-labelledby="roadmap-title">
+  <h2 id="roadmap-title">7. Known Boundaries &amp; Engineering Roadmap</h2>
+  <ul class="limits">
+    <li><strong>Intra-board real CT scope:</strong> Public SegPCBX annotations covered only one deduplicated 4-layer board (<code>pcb9</code>), so all SegPCBX metrics measure spatial generalization across <code>10/3/3</code> grid regions rather than unseen commercial PCB designs.</li>
+    <li><strong>Honest <code>soft-clDice</code> ablation outcome:</strong> Unlike thin uniform traces in <code>data_v2</code>, <code>soft-clDice</code> degraded <code>pcb9</code> scores slightly (<code>0.911 → 0.907</code> IoU, <code>2.6% → 3.5%</code> broken nets at <code>K=10</code>).</li>
+    <li><strong>Addressing the <code>0.499</code> Pad bottleneck (Next):</strong> Replacing uniform foreground sampling with pad/trace-stratified crop sampling and upgrading the 2-layer <code>5×5</code> local CNN branch to multi-dilation context directly targets sparse <code>1.47%</code> pad pixels.</li>
+    <li><strong>Solving cut-blindness &amp; <code>3/3</code> clean FA (Next):</strong> Switching RQ3 verification from <code>GT_clean vs. pred_suspect</code> to paired <code>pred_clean vs. pred_suspect</code> comparison, filtering single-layer hallucinated vias against adjacent Z-layers, and replacing Gaussian spots with physics-informed CT defect rendering.</li>
+    <li><strong>Current defect taxonomy:</strong> Tamper simulation models trace cuts and bridging traces only; added blind vias and removed pads remain future hardware-Trojan cases.</li>
+  </ul>
+</section>
+
+<section id="recipe" aria-labelledby="recipe-title">
+  <h2 id="recipe-title">8. Training &amp; Graph Extraction Notes</h2>
+  <p>SegPCBX COCO labels are rasterized bottom-up (<code>copper_plane → solder_ball → pga → trace → pad → via</code>) into <code>4</code> conductive classes, storing full <code>6</code>-class copper pours separately in <code>masks_6class/</code>. ConnectSAM freezes <code>facebook/sam3</code> weights, injects rank-8 <code>LoRALinear</code> adapters into vision attention projections (<code>0.24%</code> trainable), fuses SAM 3's finest FPN stage with a 2-layer <code>GroupNorm</code> skip stem, and trains for <code>300</code> steps on <code>288×288</code> crops (<code>lr=5e-4</code>, <code>25</code>-step linear warmup + cosine decay) under weighted cross-entropy (<code>[0.5, 2.0, 3.0, 1.5]</code>) plus multiclass Dice.</p>
+  <p>At test time, layers run through <code>288×288</code> Hann-blended overlapping windows (<code>64</code> px stride overlap) with confidence cutoff <code>tau</code> tuned solely on validation tiles. Per-layer skeletons and pad/via centroids form NetworkX netlists linked vertically across adjacent layers within <code>6.0</code> px; all reported intervals use <code>2,000</code> board-level cluster bootstrap draws via <code>eval_protocol.py</code>.</p>
+</section>
+</main>
+
+<footer class="colophon">
+  <p>ConnectSAM v2.1 benchmark portfolio · Complete reproducible training scripts, JSON logs, and synthetic generator in <a href="https://github.com/Ampplex/pcb-xray-connectivity">github.com/Ampplex/pcb-xray-connectivity</a>.</p>
+</footer>
+
+<script src="data.js" defer></script>
+<script src="app.js" defer></script>
+</body>
+</html>
