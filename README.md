@@ -147,6 +147,7 @@ python3 generate_benchmarks.py --data_root data_segpcbx --results_dir results/se
 - [`eval_protocol.py`](eval_protocol.py) — Cluster-bootstrap CIs, net connectivity counts (`broken_rate`, `merged_rate`), `cp_leak`, and per-class IoU.
 - [`graph_tamper_pipeline.py`](graph_tamper_pipeline.py) — Multi-layer NetworkX circuit graph builder, clean-board calibration, tamper detector, and `--repair` ablation.
 - [`generate_benchmarks.py`](generate_benchmarks.py) — SegPCBX benchmark table, chart, and failure-overlay generator.
+- [`site/`](site/) — Interactive static showcase web app (`index.html`, vector SVG charts, and `pcb9` quadrant inspector; deployable directly via Vercel with Root Directory `site`).
 - Companion synthetic generator & cross-board study: [`synth_pcb.py`](synth_pcb.py), [`test_synth_pcb.py`](test_synth_pcb.py), and [`BENCHMARK_SYNTHETIC.md`](BENCHMARK_SYNTHETIC.md).
 
 ## 5. Risks, Limitations & Future Work
